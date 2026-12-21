@@ -24,6 +24,7 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 ## Özellikler
 
 - **Yerel kota okuma** — T3 Code önbelleğindeki Claude, Codex ve Antigravity kayıtlarını okur; hesaplarla hiçbir bağlantı kurmaz.
+- **T3 Code olmadan da çalışır** — T3 Code'da bir sağlayıcının kaydı yoksa ama programı (`claude`, `codex`, `agy`) kuruluysa, sağlayıcı en sona planlanır ve kotası bilinmiyor olarak gösterilir.
 - **Eski veri kullanılmaz** — 15 dakikadan eski ya da yenilenme zamanı geçmiş kayıt dikkate alınmaz.
 - **Ekonomi ve rezerv seviyeleri** — en dar pencerede kalan %30 ve altı ekonomi, %10 ve altı rezerv sayılır.
 - **Riske göre plan** — küçük işlerde tek model, standart işlerde bir uzman ile bir uygulayıcı, kritik işlerde bunlara ek bağımsız inceleme.
@@ -35,7 +36,7 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 ## Gereksinimler
 
 - Derlemek için Go 1.26 veya üstü (yalnızca standart kütüphane)
-- Bu aracın okuduğu kota önbelleğini yazan T3 Code
+- Kota değerleri için T3 Code. O olmadan da plan çalışır, kotalar bilinmiyor görünür
 
 ---
 
@@ -45,6 +46,12 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 git clone https://github.com/sametbrr/codeagent-router && cd codeagent-router
 make install          # codeagent-router komutunu ~/.local/bin içine kurar
 make install-skill    # skill'i ~/.agents/skills ve ~/.claude/skills altına bağlar
+```
+
+Klon olmadan, binary içindeki skill kopyasını yazabilir:
+
+```bash
+codeagent-router install-skill ~/.agents/skills
 ```
 
 Binary'yi başka bir yere kurmak için `INSTALL_DIR` değişkenini ayarla. Skill bağlantıları klona işaret eder; `git pull` skill'i günceller, binary'yi güncellemek için `make install` komutunu yeniden çalıştır.

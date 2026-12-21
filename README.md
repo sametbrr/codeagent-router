@@ -24,6 +24,7 @@ It is a single binary and needs no network, no API key and no running service.
 ## Features
 
 - **Local quota reading** — reads the Claude, Codex and Antigravity records in the T3 Code cache; it never contacts the accounts.
+- **Works without T3 Code** — when T3 Code has no record of a provider but its program (`claude`, `codex`, `agy`) is installed, the provider is planned last with its quota shown as unknown.
 - **Stale data is ignored** — a record older than 15 minutes, or one whose reset time has passed, is not used.
 - **Economy and reserve levels** — 30% or less left in the narrowest window means economy, 10% or less means reserve.
 - **Plans by risk** — one model for small tasks, a specialist plus an implementer for standard ones, and an independent review on top for critical ones.
@@ -35,7 +36,7 @@ It is a single binary and needs no network, no API key and no running service.
 ## Requirements
 
 - Go 1.26 or newer to build (standard library only)
-- T3 Code, which writes the quota cache this tool reads
+- T3 Code for quota figures. Without it the plan still works, with quotas unknown
 
 ---
 
@@ -45,6 +46,12 @@ It is a single binary and needs no network, no API key and no running service.
 git clone https://github.com/sametbrr/codeagent-router && cd codeagent-router
 make install          # codeagent-router into ~/.local/bin
 make install-skill    # links the skill into ~/.agents/skills and ~/.claude/skills
+```
+
+Without the clone, the binary can write its built-in copy of the skill:
+
+```bash
+codeagent-router install-skill ~/.agents/skills
 ```
 
 Set `INSTALL_DIR` to install the binary elsewhere. The skill links point at the clone, so `git pull` updates the skill; run `make install` again to update the binary.
