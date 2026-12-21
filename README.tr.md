@@ -2,7 +2,7 @@
 
 # codeagent-router
 
-T3 Code'un bu makinede önbelleğe aldığı ajan kotalarını okur ve bir görevi hangi modelin çalıştıracağını planlar.
+T3 Code'un bu makinede önbelleğe aldığı ajan kotalarını okur, bir görevi hangi modelin çalıştıracağını planlar ve bu planı sağlayıcının kendi programında yürütebilir.
 
 > 🇬🇧 For English see [README.md](README.md)
 
@@ -29,7 +29,11 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 - **Ekonomi ve rezerv seviyeleri** — en dar pencerede kalan %30 ve altı ekonomi, %10 ve altı rezerv sayılır.
 - **Riske göre plan** — küçük işlerde tek model, standart işlerde bir uzman ile bir uygulayıcı, kritik işlerde bunlara ek bağımsız inceleme.
 - **Ajan skill'i** — `skills/codeagent-router`, bir ajanın aynı kurallarla görev planlamasını ya da dağıtmasını sağlar.
-- **Hiçbir şey saklanmaz** — CLI görev metnini kaydetmez.
+- **Planı yürütür** — `run`, her adımı planlanan model ve eforla `claude`, `codex` ya da `agy` içinde başlatır; `--write` verilmedikçe salt okunurdur ve neyin istendiğini, sağlayıcının neyi bildirdiğini kaydeder.
+- **API anahtarı değil abonelik** — API anahtarı değişkenleri adımlardan çıkarılır ve kayıtta listelenir.
+- **Yedek sağlayıcı ve devam** — `--fallback` ile kota bitince adım sıradaki sağlayıcıya geçer; biten adımlar iki kez çalışmaz, yarıda kesilen yazma adımı `--retry-uncertain` olmadan tekrarlanmaz.
+- **Model kataloğu** — her rolün arkasındaki model, denetlenen bir aday üzerinden değiştirilir ve geri alınabilir.
+- **`status` ve `plan` hiçbir şey saklamaz** — yalnızca `run` kayıt tutar; kayıt görev metnini içerir ve `~/.codeagent-router/tasks` altındadır.
 
 ---
 
@@ -73,6 +77,18 @@ codeagent-router plan "Check the payment callback" --json
 codeagent-router plan "Logo label" --only claudeAgent
 codeagent-router plan "Report check" --skip codex --risk critical
 echo "task text" | codeagent-router plan -                # metni kabuk geçmişine yazmaz
+
+codeagent-router run "Explain the retry logic in api/client.go"    # salt okunur adımlar
+codeagent-router run "Fix the off-by-one in pager.go" --write       # uygulama adımı dosya değiştirebilir
+codeagent-router run "Tidy the filters" --write --fallback          # kota bitince sıradakine geç
+codeagent-router run --resume 20261221-145935-81486d                # duran görevi sürdür
+codeagent-router tasks                                              # kayıtlı görevler ve adımları
+
+codeagent-router catalog show                                       # rol başına modeller
+codeagent-router catalog check                                      # T3 Code'un listelediğiyle karşılaştır
+codeagent-router catalog set codex implementer gpt-6.1-terra        # aday hazırla
+codeagent-router catalog apply                                      # kontrol geçerse kullan
+codeagent-router catalog rollback                                   # önceki kataloğa dön
 ```
 
 Ajan oturumunda: plan almak için `$codeagent-router ile bu görevi yalnızca planla`, dağıtmak için `$codeagent-router ile bu görevi ajanlara dağıt ve kontrol et`. Kullanılan host ve izinler delegasyonu desteklemelidir.
@@ -86,13 +102,22 @@ Ajan oturumunda: plan almak için `$codeagent-router ile bu görevi yalnızca pl
 1. Yerel T3 Code önbelleğindeki `claudeAgent`, `codex` ve `antigravity` JSON dosyalarını okur. Claude için genel pencereyi ve varsa oturumu kullanır. Codex için oturum ve haftalık pencerenin ikisi de gerekir.
 2. Sağlayıcıları sıralar: önce normal kapasitedeki Claude ve Codex, sonra aynı ikisi ekonomi modunda, en son Antigravity. Sağlayıcılar arasında yüzdeler toplanmaz.
 3. Riski basit sözcük kurallarıyla tahmin eder. Kritik olarak tespit edilen görev düşürülemez. Bilinmeyen hedef ya da desteklenmeyen efor seviyesi atlanır.
-4. Planı yazdırır. CLI görev başlatmaz, aktif modeli değiştirmez, yarım kalmış işi sürdürmez.
+4. Planı yazdırır. `status` ve `plan` hiçbir şey başlatmaz.
+5. `run`, planı sağlayıcının kendi programında adım adım yürütür ve her adıma öncekilerin sonucunu aktarır. Plan ve inceleme adımları her zaman salt okunurdur. Bir koşunun içinden başlatılan ikinci koşu reddedilir.
 
 Günlük hedef, kalan haftalık yüzdeden 10 puan düşülüp kalan güne bölünerek bulunur. Bu bir göstergedir, ölçülmüş görev maliyeti değildir.
 
 ---
 
 ## Sınırlamalar
+
+Adımın modeli, sağlayıcının bildirdiği hâliyle kaydedilir. Codex bunu bildirmez; kayıtta istenen model değil "not reported" görünür.
+
+**Geçici çözüm:** önemliyse modeli Codex oturumunun kendisinden doğrula.
+
+Antigravity koşuları uçtan uca doğrulanmadı; komutu `agy --help` çıktısına göre kuruldu.
+
+**Geçici çözüm:** önce salt okunur bir `run --only antigravity` dene.
 
 T3 Code önbellek biçimi iç yapıdır ve değişebilir.
 

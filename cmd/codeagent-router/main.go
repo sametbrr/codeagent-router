@@ -18,7 +18,7 @@ import (
 	"github.com/sametbrr/codeagent-router/internal/run"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
 
 const name = "codeagent-router"
 
@@ -35,6 +35,7 @@ Usage:
   %[1]s run <task | -> [plan options] [--write] [--fallback] [--dir <folder>] [--json]
   %[1]s run --resume <task-id> [--retry-uncertain] [--json]
   %[1]s tasks [--json]
+  %[1]s catalog show | check | set <provider> <role> <model> | apply [--unverified] | rollback
   %[1]s install-skill <skills-dir>
   %[1]s --version
 
@@ -72,7 +73,7 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	var positional, skip []string
 	var risk, only, resume, dir string
-	var asJSON, write, fallback, retryUncertain bool
+	var asJSON, write, fallback, retryUncertain, unverified bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		flag, value, inline := strings.Cut(a, "=")
@@ -85,6 +86,8 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 0
 		case a == "--json":
 			asJSON = true
+		case a == "--unverified":
+			unverified = true
 		case a == "--write":
 			write = true
 		case a == "--fallback":
@@ -141,6 +144,18 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	command := positional[0]
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	source, note := router.LoadCatalog(router.CatalogDir(home))
+	if note != "" {
+		fmt.Fprintf(stderr, "%s: %s\n", name, note)
+	}
+	if command == "catalog" {
+		return catalog(positional[1:], source, router.CatalogDir(home), unverified, asJSON, stdout, stderr)
+	}
 	if command == "install-skill" {
 		if len(positional) != 2 {
 			return fail("install-skill needs the skills folder, such as ~/.agents/skills")
@@ -157,7 +172,7 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runTasks(command, resume, retryUncertain, asJSON, stdout, stderr)
 	}
 	if command != "status" && command != "plan" && command != "run" {
-		return fail("unknown command %q (choose from status, plan, run, tasks, install-skill)", command)
+		return fail("unknown command %q (choose from status, plan, run, tasks, catalog, install-skill)", command)
 	}
 	if len(positional) > 2 {
 		return fail("unexpected argument %q", positional[2])
@@ -386,4 +401,114 @@ func runTasks(command, resume string, retryUncertain, asJSON bool, stdout, stder
 		}
 	}
 	return 0
+}
+
+func catalog(args []string, source, dir string, unverified, asJSON bool, stdout, stderr io.Writer) int {
+	fail := func(format string, a ...any) int {
+		fmt.Fprintf(stderr, name+": "+format+"\n", a...)
+		return 2
+	}
+	sub := "show"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	root, err := router.CacheDir()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	table := func(c []router.Entry) {
+		for _, e := range c {
+			fmt.Fprintf(stdout, "%-12s architect %-20s lead %-20s implementer %s\n", e.Provider, e.Architect, e.Lead, e.Implementer)
+		}
+	}
+	findings := func(fs []router.Finding) (blocking bool) {
+		for _, f := range fs {
+			mark := "·"
+			if f.Blocking() {
+				mark, blocking = "!", true
+			}
+			where := f.Provider
+			if f.Role != "" {
+				where += " " + f.Role + " " + f.Model
+			}
+			fmt.Fprintf(stdout, "%s %-10s %s: %s\n", mark, f.Kind, where, f.Detail)
+		}
+		return blocking
+	}
+	switch sub {
+	case "show":
+		if asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			enc.Encode(map[string]any{"source": source, "providers": router.Catalog})
+			return 0
+		}
+		fmt.Fprintf(stdout, "Catalog: %s\n", source)
+		table(router.Catalog)
+		if c, stored, err := router.Candidate(dir); stored && err == nil {
+			fmt.Fprintln(stdout, "\nCandidate (not active):")
+			table(c)
+		}
+		return 0
+	case "check":
+		c, stored, err := router.Candidate(dir)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: the candidate is not usable: %v\n", name, err)
+			return 1
+		}
+		what := "active catalog"
+		if stored {
+			what = "candidate"
+		}
+		fs := router.Check(c, root)
+		if asJSON {
+			if fs == nil {
+				fs = []router.Finding{}
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			enc.Encode(map[string]any{"checked": what, "findings": fs})
+		} else {
+			fmt.Fprintf(stdout, "Checked the %s against the models T3 Code lists.\n", what)
+			if findings(fs) {
+				return 1
+			}
+			return 0
+		}
+		for _, f := range fs {
+			if f.Blocking() {
+				return 1
+			}
+		}
+		return 0
+	case "set":
+		if len(args) != 4 {
+			return fail("catalog set needs <provider> <role> <model>")
+		}
+		if err := router.SetCandidate(dir, args[1], args[2], args[3]); err != nil {
+			return fail("%v", err)
+		}
+		fmt.Fprintf(stdout, "Candidate updated. The active catalog is unchanged; run %s catalog apply to use it.\n", name)
+		return 0
+	case "apply":
+		fs, err := router.Apply(dir, root, unverified)
+		findings(fs)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", name, err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Applied. Go back with %s catalog rollback.\n", name)
+		table(router.Catalog)
+		return 0
+	case "rollback":
+		if err := router.Rollback(dir); err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", name, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "The previous catalog is active again.")
+		table(router.Catalog)
+		return 0
+	}
+	return fail("unknown catalog command %q (choose from show, check, set, apply, rollback)", sub)
 }
