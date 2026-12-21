@@ -18,7 +18,7 @@ import (
 	"github.com/sametbrr/codeagent-router/internal/run"
 )
 
-var version = "0.3.0"
+var version = "0.1.0"
 
 const name = "codeagent-router"
 

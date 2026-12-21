@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/sametbrr/codeagent-router/main/inst
 codeagent-router install-skill ~/.agents/skills    # writes the built-in skill
 ```
 
-The script downloads the binary for your system from the latest [release](https://github.com/sametbrr/codeagent-router/releases), checks it against the release checksums and puts it into `~/.local/bin`. Run it again to update. Set `VERSION=0.3.0` for a specific release. Windows binaries are on the releases page.
+The script downloads the binary for your system from the latest [release](https://github.com/sametbrr/codeagent-router/releases), checks it against the release checksums and puts it into `~/.local/bin`. Run it again to update. Set `VERSION=0.1.0` for a specific release. Windows binaries are on the releases page.
 
 To build from source instead:
 

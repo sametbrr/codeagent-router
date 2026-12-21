@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/sametbrr/codeagent-router/main/inst
 codeagent-router install-skill ~/.agents/skills    # binary içindeki skill'i yazar
 ```
 
-Betik, sistemine uygun binary'yi son [sürümden](https://github.com/sametbrr/codeagent-router/releases) indirir, sürümün sağlama toplamlarıyla doğrular ve `~/.local/bin` içine koyar. Güncellemek için yeniden çalıştır. Belirli bir sürüm için `VERSION=0.3.0` ayarla. Windows binary'leri sürümler sayfasında.
+Betik, sistemine uygun binary'yi son [sürümden](https://github.com/sametbrr/codeagent-router/releases) indirir, sürümün sağlama toplamlarıyla doğrular ve `~/.local/bin` içine koyar. Güncellemek için yeniden çalıştır. Belirli bir sürüm için `VERSION=0.1.0` ayarla. Windows binary'leri sürümler sayfasında.
 
 Kaynaktan derlemek için:
 

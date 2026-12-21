@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs codeagent-router from a GitHub release into ~/.local/bin.
 #   INSTALL_DIR  where to put the binary (default ~/.local/bin)
-#   VERSION      a release such as 0.3.0 (default: the latest)
+#   VERSION      a release such as 0.1.0 (default: the latest)
 set -eu
 
 REPO=sametbrr/codeagent-router
