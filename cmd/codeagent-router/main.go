@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
+	codeagentrouter "github.com/sametbrr/codeagent-router"
 	"github.com/sametbrr/codeagent-router/internal/router"
 )
 
@@ -28,6 +30,7 @@ func usage(w io.Writer) {
 Usage:
   %[1]s status [--json]
   %[1]s plan <task | -> [--risk small|standard|critical] [--only <provider>] [--skip <provider>]... [--json]
+  %[1]s install-skill <skills-dir>
   %[1]s --version
 
 Providers: %s
@@ -106,8 +109,20 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	command := positional[0]
+	if command == "install-skill" {
+		if len(positional) != 2 {
+			return fail("install-skill needs the skills folder, such as ~/.agents/skills")
+		}
+		path, err := codeagentrouter.InstallSkill(positional[1])
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, path)
+		return 0
+	}
 	if command != "status" && command != "plan" {
-		return fail("unknown command %q (choose from status, plan)", command)
+		return fail("unknown command %q (choose from status, plan, install-skill)", command)
 	}
 	if len(positional) > 2 {
 		return fail("unexpected argument %q", positional[2])
@@ -121,7 +136,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	now := time.Now().UTC()
 	rows := make([]router.Row, 0, len(router.Catalog))
 	for _, e := range router.Catalog {
-		rows = append(rows, router.Inspect(e.Provider, root, now))
+		rows = append(rows, router.Discover(e.Provider, root, now, exec.LookPath))
 	}
 
 	var plan *router.Plan
@@ -175,6 +190,9 @@ func text(w io.Writer, rows []router.Row, plan *router.Plan) {
 		var parts []string
 		for _, win := range r.Windows {
 			parts = append(parts, fmt.Sprintf("%s %%%.1f → %s", win.Kind, win.Left, win.Reset))
+		}
+		if r.State == router.StateInstalled {
+			parts = append(parts, "quota unknown")
 		}
 		if r.WeeklyPointsPerDay != nil {
 			parts = append(parts, "daily target "+strconv.FormatFloat(*r.WeeklyPointsPerDay, 'f', -1, 64)+" points")

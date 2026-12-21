@@ -186,3 +186,41 @@ func TestClassify(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverWithoutT3(t *testing.T) {
+	found := func(string) (string, error) { return "/bin/x", nil }
+	missing := func(string) (string, error) { return "", os.ErrNotExist }
+	empty := t.TempDir()
+	var rows []Row
+	for _, e := range Catalog {
+		rows = append(rows, Discover(e.Provider, empty, now, found))
+	}
+	for _, r := range rows {
+		if r.State != StateInstalled || r.WeeklyPointsPerDay != nil {
+			t.Fatalf("%s: %+v", r.Provider, r)
+		}
+	}
+	for risk, count := range map[string]int{"small": 1, "standard": 2, "critical": 3} {
+		plan := Route(rows, risk, "", nil)
+		if plan.Decision != "ready" || plan.Routes[0].Provider != claude || len(plan.Routes[0].Steps) != count {
+			t.Errorf("%s: %+v", risk, plan)
+		}
+	}
+	if got := Discover(claude, empty, now, missing).State; got != "unknown" {
+		t.Errorf("no record and no program: %s", got)
+	}
+	// A provider with a known quota comes before one whose quota is unknown.
+	rows[1] = read(t, codex, fixture(codex, 20))
+	if got := Route(rows, "small", "", nil).Routes[0].Provider; got != codex {
+		t.Errorf("known quota must come first: %s", got)
+	}
+	// A stale record is not replaced by the fallback.
+	d := fixture(claude, 90)
+	limits(d)["checkedAt"] = now.Add(-time.Hour).Format(time.RFC3339Nano)
+	dir := t.TempDir()
+	raw, _ := json.Marshal(d)
+	os.WriteFile(filepath.Join(dir, claude+".json"), raw, 0o600)
+	if got := Discover(claude, dir, now, found).State; got != "stale" {
+		t.Errorf("stale record: %s", got)
+	}
+}

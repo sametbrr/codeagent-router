@@ -21,13 +21,46 @@ type Entry struct {
 	Architect   string
 	Lead        string
 	Implementer string
+
+	// Program is the provider's command-line program.
+	Program string
 }
 
 // Catalog lists the providers in order of preference.
 var Catalog = []Entry{
-	{"claudeAgent", "effort", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
-	{"codex", "reasoningEffort", "gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.2-sol"},
-	{"antigravity", "thought_level", "gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-helium"},
+	{"claudeAgent", "effort", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude"},
+	{"codex", "reasoningEffort", "gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.2-sol", "codex"},
+	{"antigravity", "thought_level", "gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-helium", "agy"},
+}
+
+// StateInstalled marks a provider whose program is on this machine but whose
+// quota is not known, because T3 Code has no record of it.
+const StateInstalled = "installed"
+
+// Discover is Inspect with a fallback: when T3 Code has no record of the
+// provider and its program is installed, the provider is usable with an
+// unknown quota. A record that exists but is stale or offline is left as it is.
+func Discover(provider, root string, now time.Time, lookPath func(string) (string, error)) Row {
+	row := Inspect(provider, root, now)
+	if row.State != "unknown" {
+		return row
+	}
+	if _, err := os.Lstat(filepath.Join(root, provider+".json")); err == nil {
+		return row
+	}
+	cat, idx := entry(provider)
+	if idx < 0 || lookPath == nil {
+		return row
+	}
+	if _, err := lookPath(cat.Program); err != nil {
+		return row
+	}
+	row.State = StateInstalled
+	row.Models = map[string][]string{}
+	for _, m := range []string{cat.Architect, cat.Lead, cat.Implementer} {
+		row.Models[m] = []string{"low", "medium", "high"}
+	}
+	return row
 }
 
 const (
@@ -401,15 +434,18 @@ func Route(rows []Row, risk, only string, skip []string) Plan {
 	var valid []Row
 	for _, r := range rows {
 		if (only == "" || r.Provider == only) && !skipped[r.Provider] &&
-			(r.State == "normal" || r.State == "eco") {
+			(r.State == "normal" || r.State == "eco" || r.State == StateInstalled) {
 			valid = append(valid, r)
 		}
 	}
 	rank := func(r Row) int {
 		_, idx := entry(r.Provider)
 		n := idx
-		if r.State == "eco" {
+		switch r.State {
+		case "eco":
 			n += 10
+		case StateInstalled:
+			n += 20
 		}
 		if r.Provider == "antigravity" {
 			n += 100
