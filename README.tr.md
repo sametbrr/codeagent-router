@@ -11,8 +11,7 @@ T3 Code'un bu makinede önbelleğe aldığı ajan kotalarını okur, bir görevi
 ## Hızlı Başlangıç
 
 ```bash
-git clone https://github.com/sametbrr/codeagent-router && cd codeagent-router
-make install        # ~/.local/bin içine derler
+curl -fsSL https://raw.githubusercontent.com/sametbrr/codeagent-router/main/install.sh | sh   # ~/.local/bin içine kurar
 codeagent-router status
 codeagent-router plan "Tidy the dashboard filters"
 ```
@@ -39,7 +38,8 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 
 ## Gereksinimler
 
-- Derlemek için Go 1.26 veya üstü (yalnızca standart kütüphane)
+- Kurulum betiği için macOS ya da Linux; Windows binary'leri sürümler sayfasında
+- Go 1.26 veya üstü yalnızca kaynaktan derlemek için gerekir (yalnızca standart kütüphane)
 - Kota değerleri için T3 Code. O olmadan da plan çalışır, kotalar bilinmiyor görünür
 
 ---
@@ -47,15 +47,18 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 ## Kurulum
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/sametbrr/codeagent-router/main/install.sh | sh
+codeagent-router install-skill ~/.agents/skills    # binary içindeki skill'i yazar
+```
+
+Betik, sistemine uygun binary'yi son [sürümden](https://github.com/sametbrr/codeagent-router/releases) indirir, sürümün sağlama toplamlarıyla doğrular ve `~/.local/bin` içine koyar. Güncellemek için yeniden çalıştır. Belirli bir sürüm için `VERSION=0.3.0` ayarla. Windows binary'leri sürümler sayfasında.
+
+Kaynaktan derlemek için:
+
+```bash
 git clone https://github.com/sametbrr/codeagent-router && cd codeagent-router
 make install          # codeagent-router komutunu ~/.local/bin içine kurar
 make install-skill    # skill'i ~/.agents/skills ve ~/.claude/skills altına bağlar
-```
-
-Klon olmadan, binary içindeki skill kopyasını yazabilir:
-
-```bash
-codeagent-router install-skill ~/.agents/skills
 ```
 
 Binary'yi başka bir yere kurmak için `INSTALL_DIR` değişkenini ayarla. Skill bağlantıları klona işaret eder; `git pull` skill'i günceller, binary'yi güncellemek için `make install` komutunu yeniden çalıştır.

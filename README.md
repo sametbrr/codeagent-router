@@ -11,8 +11,7 @@ Reads the agent quotas T3 Code has cached on this machine, plans which model sho
 ## Quick Start
 
 ```bash
-git clone https://github.com/sametbrr/codeagent-router && cd codeagent-router
-make install        # builds into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/sametbrr/codeagent-router/main/install.sh | sh   # into ~/.local/bin
 codeagent-router status
 codeagent-router plan "Tidy the dashboard filters"
 ```
@@ -39,7 +38,8 @@ It is a single binary and needs no network, no API key and no running service.
 
 ## Requirements
 
-- Go 1.26 or newer to build (standard library only)
+- macOS or Linux for the install script; Windows binaries are on the releases page
+- Go 1.26 or newer only to build from source (standard library only)
 - T3 Code for quota figures. Without it the plan still works, with quotas unknown
 
 ---
@@ -47,15 +47,18 @@ It is a single binary and needs no network, no API key and no running service.
 ## Installation
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/sametbrr/codeagent-router/main/install.sh | sh
+codeagent-router install-skill ~/.agents/skills    # writes the built-in skill
+```
+
+The script downloads the binary for your system from the latest [release](https://github.com/sametbrr/codeagent-router/releases), checks it against the release checksums and puts it into `~/.local/bin`. Run it again to update. Set `VERSION=0.3.0` for a specific release. Windows binaries are on the releases page.
+
+To build from source instead:
+
+```bash
 git clone https://github.com/sametbrr/codeagent-router && cd codeagent-router
 make install          # codeagent-router into ~/.local/bin
 make install-skill    # links the skill into ~/.agents/skills and ~/.claude/skills
-```
-
-Without the clone, the binary can write its built-in copy of the skill:
-
-```bash
-codeagent-router install-skill ~/.agents/skills
 ```
 
 Set `INSTALL_DIR` to install the binary elsewhere. The skill links point at the clone, so `git pull` updates the skill; run `make install` again to update the binary.

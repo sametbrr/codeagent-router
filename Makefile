@@ -3,7 +3,8 @@
 BINARY_NAME=codeagent-router
 BUILD_DIR=bin
 INSTALL_DIR?=$(HOME)/.local/bin
-LDFLAGS=-ldflags "-s -w"
+VERSION?=0.3.0
+LDFLAGS=-ldflags "-s -w -X main.version=$(VERSION)"
 
 build:
 	go build $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) ./cmd/codeagent-router
