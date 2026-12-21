@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	codeagentrouter "github.com/sametbrr/codeagent-router"
 	"github.com/sametbrr/codeagent-router/internal/router"
+	"github.com/sametbrr/codeagent-router/internal/run"
 )
 
 var version = "0.2.0"
@@ -21,7 +23,7 @@ var version = "0.2.0"
 const name = "codeagent-router"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	os.Exit(cli(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func usage(w io.Writer) {
@@ -30,11 +32,19 @@ func usage(w io.Writer) {
 Usage:
   %[1]s status [--json]
   %[1]s plan <task | -> [--risk small|standard|critical] [--only <provider>] [--skip <provider>]... [--json]
+  %[1]s run <task | -> [plan options] [--write] [--fallback] [--dir <folder>] [--json]
+  %[1]s run --resume <task-id> [--retry-uncertain] [--json]
+  %[1]s tasks [--json]
   %[1]s install-skill <skills-dir>
   %[1]s --version
 
 Providers: %s
 Pass - as the task to read it from stdin.
+
+run starts each step of the plan in the provider's own program and records it
+under ~/.codeagent-router/tasks. Steps are read-only unless --write is given.
+--fallback lets a step move to the next provider when a quota runs out.
+API key variables are removed from the steps, so the subscription is used.
 `, name, strings.Join(providers(), ", "))
 }
 
@@ -55,14 +65,14 @@ func oneOf(value string, allowed []string) bool {
 	return false
 }
 
-func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(stderr, name+": "+format+"\n", a...)
 		return 2
 	}
 	var positional, skip []string
-	var risk, only string
-	var asJSON bool
+	var risk, only, resume, dir string
+	var asJSON, write, fallback, retryUncertain bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		flag, value, inline := strings.Cut(a, "=")
@@ -75,6 +85,25 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 0
 		case a == "--json":
 			asJSON = true
+		case a == "--write":
+			write = true
+		case a == "--fallback":
+			fallback = true
+		case a == "--retry-uncertain":
+			retryUncertain = true
+		case flag == "--resume" || flag == "--dir":
+			if !inline {
+				if i+1 >= len(args) {
+					return fail("%s needs a value", flag)
+				}
+				i++
+				value = args[i]
+			}
+			if flag == "--resume" {
+				resume = value
+			} else {
+				dir = value
+			}
 		case flag == "--risk" || flag == "--only" || flag == "--skip":
 			if !inline {
 				if i+1 >= len(args) {
@@ -104,6 +133,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			positional = append(positional, a)
 		}
 	}
+	if resume != "" {
+		positional = append([]string{"run"}, positional...)
+	}
 	if len(positional) == 0 {
 		usage(stderr)
 		return 2
@@ -121,8 +153,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, path)
 		return 0
 	}
-	if command != "status" && command != "plan" {
-		return fail("unknown command %q (choose from status, plan, install-skill)", command)
+	if command == "tasks" || (command == "run" && resume != "") {
+		return runTasks(command, resume, retryUncertain, asJSON, stdout, stderr)
+	}
+	if command != "status" && command != "plan" && command != "run" {
+		return fail("unknown command %q (choose from status, plan, run, tasks, install-skill)", command)
 	}
 	if len(positional) > 2 {
 		return fail("unexpected argument %q", positional[2])
@@ -140,8 +175,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	var plan *router.Plan
-	if command == "plan" {
-		var task string
+	var task string
+	if command == "plan" || command == "run" {
 		if len(positional) == 2 {
 			task = positional[1]
 		}
@@ -162,6 +197,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		p := router.Route(rows, level, only, skip)
 		plan = &p
+	}
+	if command == "run" {
+		return runNew(task, dir, *plan, write, fallback, asJSON, stdout, stderr)
 	}
 
 	if asJSON {
@@ -217,4 +255,135 @@ func text(w io.Writer, rows []router.Row, plan *router.Plan) {
 			fmt.Fprintf(w, "  %s %s %s\n", s.Role, s.Target.Model, effort)
 		}
 	}
+}
+
+// newRunner is replaced by tests.
+var newRunner = func() (run.Runner, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return run.Runner{}, err
+	}
+	return run.Runner{Dir: run.TasksDir(home), Environ: os.Environ(), Now: time.Now, Exec: execProvider}, nil
+}
+
+func execProvider(argv, env []string, dir string) (run.Result, error) {
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env, cmd.Dir = env, dir
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return run.Result{Stdout: string(out), ExitCode: exit.ExitCode()}, nil
+	}
+	return run.Result{Stdout: string(out)}, err
+}
+
+func runNew(task, dir string, plan router.Plan, write, fallback, asJSON bool, stdout, stderr io.Writer) int {
+	r, err := newRunner()
+	if err == nil && dir == "" {
+		dir, err = os.Getwd()
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	t, err := r.New(task, dir, plan, write, fallback)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", name, err)
+		return 2
+	}
+	if !asJSON {
+		fmt.Fprintf(stdout, "Task %s · %s · %s\n", t.ID, t.Risk, t.Provider)
+		if len(t.KeysRemoved) > 0 {
+			fmt.Fprintf(stdout, "Not passed to the steps: %s\n", strings.Join(t.KeysRemoved, ", "))
+		}
+	}
+	return finish(r, t, false, asJSON, stdout, stderr)
+}
+
+func finish(r run.Runner, t *run.Task, retryUncertain, asJSON bool, stdout, stderr io.Writer) int {
+	var progress func(run.StepRecord)
+	if !asJSON {
+		progress = func(s run.StepRecord) { printStep(stdout, s) }
+	}
+	err := r.Continue(t, retryUncertain, progress)
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		enc.SetEscapeHTML(false)
+		enc.Encode(t)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\nResume with: %s run --resume %s\n", name, err, name, t.ID)
+		return 1
+	}
+	if !asJSON {
+		if last := t.Steps[len(t.Steps)-1]; last.Output != "" {
+			fmt.Fprintf(stdout, "\n%s\n", last.Output)
+		}
+	}
+	return 0
+}
+
+func printStep(w io.Writer, s run.StepRecord) {
+	effort := ""
+	for _, v := range s.Target.Options {
+		effort = v
+	}
+	actual := s.ActualModel
+	if actual == "" {
+		actual = "not reported"
+	}
+	note := ""
+	if s.MovedFrom != "" {
+		note = " · moved from " + s.MovedFrom
+	}
+	if s.Failure != "" {
+		note += " · " + s.Failure
+	}
+	fmt.Fprintf(w, "  %-6s %-18s %s %s %s · ran on: %s · %s%s\n", s.Status, s.Role,
+		s.Target.ProviderInstanceID, s.Target.Model, effort, actual, s.Permission, note)
+}
+
+func runTasks(command, resume string, retryUncertain, asJSON bool, stdout, stderr io.Writer) int {
+	r, err := newRunner()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if command == "run" {
+		t, err := r.Load(resume)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", name, err)
+			return 2
+		}
+		if t.Status == run.Done {
+			fmt.Fprintf(stdout, "Task %s is already done; nothing was run.\n", t.ID)
+			return 0
+		}
+		if !asJSON {
+			fmt.Fprintf(stdout, "Task %s · %s · %s (resumed)\n", t.ID, t.Risk, t.Provider)
+		}
+		return finish(r, t, retryUncertain, asJSON, stdout, stderr)
+	}
+	tasks := r.List()
+	if asJSON {
+		if tasks == nil {
+			tasks = []run.Task{}
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		enc.SetEscapeHTML(false)
+		enc.Encode(tasks)
+		return 0
+	}
+	if len(tasks) == 0 {
+		fmt.Fprintln(stdout, "No tasks yet.")
+	}
+	for _, t := range tasks {
+		fmt.Fprintf(stdout, "%s  %-7s %-8s %s\n", t.ID, t.Status, t.Risk, t.Provider)
+		for _, s := range t.Steps {
+			printStep(stdout, s)
+		}
+	}
+	return 0
 }
