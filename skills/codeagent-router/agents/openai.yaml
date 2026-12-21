@@ -1,0 +1,4 @@
+interface:
+  display_name: "CodeAgent Router"
+  short_description: "Kota ve riske göre T3 görevlerini planla"
+  default_prompt: "Bu işi $codeagent-router ile planla."

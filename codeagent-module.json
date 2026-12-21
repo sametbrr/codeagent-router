@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "router",
+  "name": "CodeAgent Router",
+  "version": "0.2.0",
+  "contract": 1,
+  "capabilities": ["router.status", "router.plan"],
+  "apps": ["claude-code", "codex", "antigravity", "t3-code"],
+  "permissions": [],
+  "invoke": { "type": "cli", "command": ["codeagent-router", "--json"] }
+}
