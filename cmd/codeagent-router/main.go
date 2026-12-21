@@ -18,7 +18,7 @@ import (
 	"github.com/sametbrr/codeagent-router/internal/run"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 const name = "codeagent-router"
 
@@ -32,7 +32,7 @@ func usage(w io.Writer) {
 Usage:
   %[1]s status [--json]
   %[1]s plan <task | -> [--risk small|standard|critical] [--only <provider>] [--skip <provider>]... [--json]
-  %[1]s run <task | -> [plan options] [--write] [--fallback] [--dir <folder>] [--json]
+  %[1]s run <task | -> [plan options] [--prompt <file>] [--write] [--fallback] [--dir <folder>] [--json]
   %[1]s run --resume <task-id> [--retry-uncertain] [--json]
   %[1]s tasks [--json]
   %[1]s catalog show | check | set <provider> <role> <model> | apply [--unverified] | rollback
@@ -44,6 +44,8 @@ Pass - as the task to read it from stdin.
 
 run starts each step of the plan in the provider's own program and records it
 under ~/.codeagent-router/tasks. Steps are read-only unless --write is given.
+--prompt sends the text of a file instead of the task; the task still decides the
+risk, the model and the effort.
 --fallback lets a step move to the next provider when a quota runs out.
 API key variables are removed from the steps, so the subscription is used.
 `, name, strings.Join(providers(), ", "))
@@ -72,7 +74,7 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var positional, skip []string
-	var risk, only, resume, dir string
+	var risk, only, resume, dir, promptFile string
 	var asJSON, write, fallback, retryUncertain, unverified bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -94,7 +96,7 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fallback = true
 		case a == "--retry-uncertain":
 			retryUncertain = true
-		case flag == "--resume" || flag == "--dir":
+		case flag == "--resume" || flag == "--dir" || flag == "--prompt":
 			if !inline {
 				if i+1 >= len(args) {
 					return fail("%s needs a value", flag)
@@ -102,9 +104,12 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				i++
 				value = args[i]
 			}
-			if flag == "--resume" {
+			switch flag {
+			case "--resume":
 				resume = value
-			} else {
+			case "--prompt":
+				promptFile = value
+			default:
 				dir = value
 			}
 		case flag == "--risk" || flag == "--only" || flag == "--skip":
@@ -152,6 +157,9 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	source, note := router.LoadCatalog(router.CatalogDir(home))
 	if note != "" {
 		fmt.Fprintf(stderr, "%s: %s\n", name, note)
+	}
+	if promptFile != "" && (command != "run" || resume != "") {
+		return fail("--prompt belongs to a new run")
 	}
 	if command == "catalog" {
 		return catalog(positional[1:], source, router.CatalogDir(home), unverified, asJSON, stdout, stderr)
@@ -214,7 +222,17 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		plan = &p
 	}
 	if command == "run" {
-		return runNew(task, dir, *plan, write, fallback, asJSON, stdout, stderr)
+		prompt := ""
+		if promptFile != "" {
+			data, err := os.ReadFile(promptFile)
+			if err != nil {
+				return fail("cannot read the prompt: %v", err)
+			}
+			if prompt = strings.TrimSpace(string(data)); prompt == "" {
+				return fail("the prompt file %s is empty", promptFile)
+			}
+		}
+		return runNew(task, prompt, dir, *plan, write, fallback, asJSON, stdout, stderr)
 	}
 
 	if asJSON {
@@ -244,7 +262,7 @@ func text(w io.Writer, rows []router.Row, plan *router.Plan) {
 		for _, win := range r.Windows {
 			parts = append(parts, fmt.Sprintf("%s %%%.1f → %s", win.Kind, win.Left, win.Reset))
 		}
-		if r.State == router.StateInstalled {
+		if r.State == router.StateInstalled || r.State == "stale" {
 			parts = append(parts, "quota unknown")
 		}
 		if r.WeeklyPointsPerDay != nil {
@@ -292,7 +310,7 @@ func execProvider(argv, env []string, dir string) (run.Result, error) {
 	return run.Result{Stdout: string(out)}, err
 }
 
-func runNew(task, dir string, plan router.Plan, write, fallback, asJSON bool, stdout, stderr io.Writer) int {
+func runNew(task, prompt, dir string, plan router.Plan, write, fallback, asJSON bool, stdout, stderr io.Writer) int {
 	r, err := newRunner()
 	if err == nil && dir == "" {
 		dir, err = os.Getwd()
@@ -306,6 +324,7 @@ func runNew(task, dir string, plan router.Plan, write, fallback, asJSON bool, st
 		fmt.Fprintf(stderr, "%s: %v\n", name, err)
 		return 2
 	}
+	t.Prompt = prompt
 	if !asJSON {
 		fmt.Fprintf(stdout, "Task %s · %s · %s\n", t.ID, t.Risk, t.Provider)
 		if len(t.KeysRemoved) > 0 {

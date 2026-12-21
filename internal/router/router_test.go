@@ -223,4 +223,20 @@ func TestDiscoverWithoutT3(t *testing.T) {
 	if got := Discover(claude, dir, now, found).State; got != "stale" {
 		t.Errorf("stale record: %s", got)
 	}
+	// It can still be used, after providers whose quota is known.
+	stale := Discover(claude, dir, now, found)
+	if plan := Route([]Row{stale}, "small", claude, nil); plan.Decision != "ready" {
+		t.Errorf("only a stale provider: %+v", plan)
+	}
+	if got := Route([]Row{stale, rows[1]}, "small", "", nil).Routes; len(got) != 2 || got[0].Provider != codex {
+		t.Errorf("stale must come last: %+v", got)
+	}
+	if plan := Route([]Row{Discover(claude, dir, now, missing)}, "small", "", nil); plan.Decision != "wait" {
+		t.Errorf("stale without its program: %+v", plan)
+	}
+	// Used up when last measured and not reset since: still out of quota.
+	windows(d)[0].(map[string]any)["usedPercent"] = 100
+	if got := read(t, claude, d).State; got != "empty" {
+		t.Errorf("old record of a used-up quota: %s", got)
+	}
 }

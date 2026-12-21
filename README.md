@@ -23,7 +23,7 @@ It is a single binary and needs no network, no API key and no running service.
 ## Features
 
 - **Local quota reading** — reads the Claude, Codex and Antigravity records in the T3 Code cache; it never contacts the accounts.
-- **Works without T3 Code** — when T3 Code has no record of a provider but its program (`claude`, `codex`, `agy`) is installed, the provider is planned last with its quota shown as unknown.
+- **Works without T3 Code** — when T3 Code has no record of a provider but its program (`claude`, `codex`, `agy`) is installed, the provider is planned last with its quota shown as unknown. The same goes for a quota measured too long ago, unless it was used up and has not reset since.
 - **Stale data is ignored** — a record older than 15 minutes, or one whose reset time has passed, is not used.
 - **Economy and reserve levels** — 30% or less left in the narrowest window means economy, 10% or less means reserve.
 - **Plans by risk** — one model for small tasks, a specialist plus an implementer for standard ones, and an independent review on top for critical ones.
@@ -38,7 +38,7 @@ It is a single binary and needs no network, no API key and no running service.
 
 ## Requirements
 
-- macOS or Linux for the install script; Windows binaries are on the releases page
+- macOS or Linux for `install.sh`. On Windows run `irm https://raw.githubusercontent.com/sametbrr/codeagent-router/main/install.ps1 | iex` in PowerShell; it has not been tested on a Windows machine yet
 - Go 1.26 or newer only to build from source (standard library only)
 - T3 Code for quota figures. Without it the plan still works, with quotas unknown
 
@@ -83,6 +83,7 @@ echo "task text" | codeagent-router plan -                # keeps the text out o
 
 codeagent-router run "Explain the retry logic in api/client.go"    # read-only steps
 codeagent-router run "Fix the off-by-one in pager.go" --write       # the implement step may edit files
+codeagent-router run "Tidy the filters" --prompt tuned.md --write  # send a prompt you wrote for the planned model
 codeagent-router run "Tidy the filters" --write --fallback          # move on when a quota runs out
 codeagent-router run --resume 20261221-145935-81486d                # continue a stopped task
 codeagent-router tasks                                              # recorded tasks and their steps

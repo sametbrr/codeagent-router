@@ -39,13 +39,14 @@ const StateInstalled = "installed"
 
 // Discover is Inspect with a fallback: when T3 Code has no record of the
 // provider and its program is installed, the provider is usable with an
-// unknown quota. A record that exists but is stale or offline is left as it is.
+// unknown quota. A stale record keeps its state, and is usable the same way.
+// A record that is offline or malformed is left as it is.
 func Discover(provider, root string, now time.Time, lookPath func(string) (string, error)) Row {
 	row := Inspect(provider, root, now)
-	if row.State != "unknown" {
+	if row.State != "unknown" && row.State != "stale" {
 		return row
 	}
-	if _, err := os.Lstat(filepath.Join(root, provider+".json")); err == nil {
+	if _, err := os.Lstat(filepath.Join(root, provider+".json")); err == nil && row.State != "stale" {
 		return row
 	}
 	cat, idx := entry(provider)
@@ -55,7 +56,9 @@ func Discover(provider, root string, now time.Time, lookPath func(string) (strin
 	if _, err := lookPath(cat.Program); err != nil {
 		return row
 	}
-	row.State = StateInstalled
+	if row.State != "stale" {
+		row.State = StateInstalled
+	}
 	row.Models = map[string][]string{}
 	for _, m := range []string{cat.Architect, cat.Lead, cat.Implementer} {
 		row.Models[m] = []string{"low", "medium", "high"}
@@ -192,6 +195,23 @@ func Inspect(provider, root string, now time.Time) Row {
 	return row
 }
 
+// exhausted reports whether an old measurement still tells that the quota is
+// out: a window that was used up and has not been reset since.
+func exhausted(provider string, v any, now time.Time) bool {
+	windows, _ := list(v)
+	for _, item := range windows {
+		w, _ := item.(map[string]any)
+		if provider == "claudeAgent" && w["id"] == "seven_day_fable" {
+			continue
+		}
+		used, _ := w["usedPercent"].(float64)
+		if reset, err := timestamp(w["resetsAt"]); err == nil && used >= 100 && reset.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
 func inspect(provider, root string, now time.Time) (Row, error) {
 	row := Row{Provider: provider, State: "unknown", Windows: []Window{}}
 	cat, idx := entry(provider)
@@ -228,6 +248,9 @@ func inspect(provider, root string, now time.Time) (Row, error) {
 	}
 	if age := now.Sub(checked); truthy(limits["needsUsageAccess"]) || age < 0 || age > maxAge {
 		row.State = "stale"
+		if age >= 0 && exhausted(provider, limits["windows"], now) {
+			row.State = "empty"
+		}
 		return row, nil
 	}
 	windows, err := list(limits["windows"])
@@ -424,6 +447,12 @@ func step(row Row, role, model, effort string) *Step {
 	return nil
 }
 
+// quotaUnknown reports a provider that can run although its quota is not
+// known. It is planned after those with a known quota.
+func quotaUnknown(r Row) bool {
+	return r.State == StateInstalled || (r.State == "stale" && len(r.Models) > 0)
+}
+
 // Route builds the plan for a task of the given risk. only limits the plan
 // to one provider; skip leaves providers out.
 func Route(rows []Row, risk, only string, skip []string) Plan {
@@ -434,17 +463,17 @@ func Route(rows []Row, risk, only string, skip []string) Plan {
 	var valid []Row
 	for _, r := range rows {
 		if (only == "" || r.Provider == only) && !skipped[r.Provider] &&
-			(r.State == "normal" || r.State == "eco" || r.State == StateInstalled) {
+			(r.State == "normal" || r.State == "eco" || quotaUnknown(r)) {
 			valid = append(valid, r)
 		}
 	}
 	rank := func(r Row) int {
 		_, idx := entry(r.Provider)
 		n := idx
-		switch r.State {
-		case "eco":
+		switch {
+		case r.State == "eco":
 			n += 10
-		case StateInstalled:
+		case quotaUnknown(r):
 			n += 20
 		}
 		if r.Provider == "antigravity" {

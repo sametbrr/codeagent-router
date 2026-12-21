@@ -233,3 +233,27 @@ func TestLoadRejectsBadIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptReplacesTheTaskText(t *testing.T) {
+	f := &fake{}
+	r := f.runner(t)
+	p := plan()
+	p.Routes[0].Steps = append(p.Routes[0].Steps, step("claudeAgent", "review", "claude-opus-5-5", "high"))
+	task, _ := r.New("short task", "/work", p, true, false)
+	task.Prompt = "tuned prompt"
+	if err := r.Continue(task, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range f.calls {
+		sent := flagValue(c.argv, "-p")
+		if !strings.Contains(sent, "tuned prompt") {
+			t.Errorf("step %d did not get the prompt: %s", i, sent)
+		}
+		if got, want := strings.Contains(sent, "short task"), i == 2; got != want {
+			t.Errorf("step %d original request: %v, want %v", i, got, want)
+		}
+	}
+	if saved, err := r.Load(task.ID); err != nil || saved.Prompt != "tuned prompt" {
+		t.Errorf("prompt not recorded: %+v %v", saved, err)
+	}
+}

@@ -23,7 +23,7 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 ## Özellikler
 
 - **Yerel kota okuma** — T3 Code önbelleğindeki Claude, Codex ve Antigravity kayıtlarını okur; hesaplarla hiçbir bağlantı kurmaz.
-- **T3 Code olmadan da çalışır** — T3 Code'da bir sağlayıcının kaydı yoksa ama programı (`claude`, `codex`, `agy`) kuruluysa, sağlayıcı en sona planlanır ve kotası bilinmiyor olarak gösterilir.
+- **T3 Code olmadan da çalışır** — T3 Code'da bir sağlayıcının kaydı yoksa ama programı (`claude`, `codex`, `agy`) kuruluysa, sağlayıcı en sona planlanır ve kotası bilinmiyor olarak gösterilir. Çok eski ölçülmüş kota da böyledir; ancak son ölçümde bitmiş ve henüz yenilenmemişse bitmiş sayılır.
 - **Eski veri kullanılmaz** — 15 dakikadan eski ya da yenilenme zamanı geçmiş kayıt dikkate alınmaz.
 - **Ekonomi ve rezerv seviyeleri** — en dar pencerede kalan %30 ve altı ekonomi, %10 ve altı rezerv sayılır.
 - **Riske göre plan** — küçük işlerde tek model, standart işlerde bir uzman ile bir uygulayıcı, kritik işlerde bunlara ek bağımsız inceleme.
@@ -38,7 +38,7 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 
 ## Gereksinimler
 
-- Kurulum betiği için macOS ya da Linux; Windows binary'leri sürümler sayfasında
+- `install.sh` için macOS ya da Linux. Windows'ta PowerShell'de `irm https://raw.githubusercontent.com/sametbrr/codeagent-router/main/install.ps1 | iex` çalıştır; Windows makinede henüz denenmedi
 - Go 1.26 veya üstü yalnızca kaynaktan derlemek için gerekir (yalnızca standart kütüphane)
 - Kota değerleri için T3 Code. O olmadan da plan çalışır, kotalar bilinmiyor görünür
 
@@ -83,6 +83,7 @@ echo "task text" | codeagent-router plan -                # metni kabuk geçmiş
 
 codeagent-router run "Explain the retry logic in api/client.go"    # salt okunur adımlar
 codeagent-router run "Fix the off-by-one in pager.go" --write       # uygulama adımı dosya değiştirebilir
+codeagent-router run "Tidy the filters" --prompt tuned.md --write  # planlanan model için yazdığın prompt'u gönder
 codeagent-router run "Tidy the filters" --write --fallback          # kota bitince sıradakine geç
 codeagent-router run --resume 20261221-145935-81486d                # duran görevi sürdür
 codeagent-router tasks                                              # kayıtlı görevler ve adımları

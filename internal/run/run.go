@@ -73,6 +73,7 @@ type Task struct {
 	UpdatedAt     string          `json:"updatedAt"`
 	Dir           string          `json:"dir"`
 	Task          string          `json:"task"`
+	Prompt        string          `json:"prompt,omitempty"` // sent instead of Task, which chose the plan
 	Risk          string          `json:"risk"`
 	Write         bool            `json:"write"`
 	Fallback      bool            `json:"fallback"`
@@ -415,13 +416,24 @@ func parse(provider, stdout string) (text, model string, failed bool) {
 func prompt(t *Task, index int) string {
 	s := t.Steps[index]
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Task\n%s\n\n", strings.TrimSpace(t.Task))
+	if t.Prompt == "" {
+		fmt.Fprintf(&b, "## Task\n%s\n\n", strings.TrimSpace(t.Task))
+	} else {
+		fmt.Fprintf(&b, "## Task\n%s\n\n", strings.TrimSpace(t.Prompt))
+		if s.Role == "review" {
+			// Judge the work against the request, not only its rewritten form.
+			fmt.Fprintf(&b, "## Original request\n%s\n\n", strings.TrimSpace(t.Task))
+		}
+	}
 	for i := 0; i < index; i++ {
 		if out := t.Steps[i].Output; out != "" {
 			fmt.Fprintf(&b, "## Result of the earlier %q step\n%s\n\n", t.Steps[i].Role, clip(out, 8000))
 		}
 	}
 	b.WriteString("## Your part\n")
+	// The program reads the user's own instruction files, which may ask it to
+	// plan or hand over work. This step is already the result of that.
+	b.WriteString("CodeAgent Router assigned this step to you. Do it yourself: do not plan its routing, use a cakit skill or hand it to another agent.\n")
 	if s.MovedFrom != "" {
 		fmt.Fprintf(&b, "An earlier attempt at this step on %s stopped when its quota ran out. Look at the working tree first and do not repeat a change that is already there.\n", s.MovedFrom)
 	}
