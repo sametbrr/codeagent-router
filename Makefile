@@ -3,7 +3,7 @@
 BINARY_NAME=codeagent-router
 BUILD_DIR=bin
 INSTALL_DIR?=$(HOME)/.local/bin
-VERSION?=0.2.0
+VERSION?=0.3.0
 LDFLAGS=-ldflags "-s -w -X main.version=$(VERSION)"
 
 build:
