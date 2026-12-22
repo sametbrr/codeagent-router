@@ -31,11 +31,12 @@ func usage(w io.Writer) {
 
 Usage:
   %[1]s status [--json]
-  %[1]s plan <task | -> [--risk small|standard|critical] [--only <provider>] [--skip <provider>]... [--json]
+  %[1]s plan <task | -> [--work light|routine|large|hard] [--sensitive] [--only <provider>] [--skip <provider>]... [--json]
   %[1]s run <task | -> [plan options] [--prompt <file>] [--write] [--fallback] [--dir <folder>] [--json]
   %[1]s run --resume <task-id> [--retry-uncertain] [--json]
   %[1]s tasks [--json]
-  %[1]s catalog show | check | set <provider> <role> <model> | apply [--unverified] | rollback
+  %[1]s catalog show | check | suggest | set <provider> <tier> <model> | apply [--unverified] | rollback
+  %[1]s prefs [show | set <name> <value> | reset]
   %[1]s install-skill <skills-dir>
   %[1]s --version
 
@@ -44,8 +45,13 @@ Pass - as the task to read it from stdin.
 
 run starts each step of the plan in the provider's own program and records it
 under ~/.codeagent-router/tasks. Steps are read-only unless --write is given.
+The caller judges the work: light (a typo, a rename, a one-line change),
+routine (a clear fix or small feature), large (a big feature with clear
+boundaries) or hard (an unknown cause or an open design). Without --work the wording decides, and routine is the default.
+--sensitive marks money, live data, permissions, releases and deletion: it
+adds a review and changes no model. Such wording is detected as well.
 --prompt sends the text of a file instead of the task; the task still decides the
-risk, the model and the effort.
+class, the model and the effort.
 --fallback lets a step move to the next provider when a quota runs out.
 API key variables are removed from the steps, so the subscription is used.
 `, name, strings.Join(providers(), ", "))
@@ -74,8 +80,8 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var positional, skip []string
-	var risk, only, resume, dir, promptFile string
-	var asJSON, write, fallback, retryUncertain, unverified bool
+	var work, only, resume, dir, promptFile string
+	var sensitive, asJSON, write, fallback, retryUncertain, unverified bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		flag, value, inline := strings.Cut(a, "=")
@@ -90,6 +96,8 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			asJSON = true
 		case a == "--unverified":
 			unverified = true
+		case a == "--sensitive":
+			sensitive = true
 		case a == "--write":
 			write = true
 		case a == "--fallback":
@@ -112,7 +120,7 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			default:
 				dir = value
 			}
-		case flag == "--risk" || flag == "--only" || flag == "--skip":
+		case flag == "--work" || flag == "--only" || flag == "--skip":
 			if !inline {
 				if i+1 >= len(args) {
 					return fail("%s needs a value", flag)
@@ -121,15 +129,15 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				value = args[i]
 			}
 			allowed := providers()
-			if flag == "--risk" {
-				allowed = []string{"small", "standard", "critical"}
+			if flag == "--work" {
+				allowed = router.Works
 			}
 			if !oneOf(value, allowed) {
 				return fail("invalid value %q for %s (choose from %s)", value, flag, strings.Join(allowed, ", "))
 			}
 			switch flag {
-			case "--risk":
-				risk = value
+			case "--work":
+				work = value
 			case "--only":
 				only = value
 			default:
@@ -164,6 +172,13 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if command == "catalog" {
 		return catalog(positional[1:], source, router.CatalogDir(home), unverified, asJSON, stdout, stderr)
 	}
+	prefs, note := router.LoadPrefs(router.CatalogDir(home))
+	if note != "" {
+		fmt.Fprintf(stderr, "%s: %s\n", name, note)
+	}
+	if command == "prefs" {
+		return preferences(positional[1:], prefs, router.CatalogDir(home), asJSON, stdout, stderr)
+	}
 	if command == "install-skill" {
 		if len(positional) != 2 {
 			return fail("install-skill needs the skills folder, such as ~/.agents/skills")
@@ -180,7 +195,7 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runTasks(command, resume, retryUncertain, asJSON, stdout, stderr)
 	}
 	if command != "status" && command != "plan" && command != "run" {
-		return fail("unknown command %q (choose from status, plan, run, tasks, catalog, install-skill)", command)
+		return fail("unknown command %q (choose from status, plan, run, tasks, catalog, prefs, install-skill)", command)
 	}
 	if len(positional) > 2 {
 		return fail("unexpected argument %q", positional[2])
@@ -214,11 +229,16 @@ func cli(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if strings.TrimSpace(task) == "" {
 			return fail("a task text is required")
 		}
-		level := router.Classify(task)
-		if level != "critical" && risk != "" {
-			level = risk
+		if work == "" {
+			work = router.Classify(task)
 		}
-		p := router.Route(rows, level, only, skip)
+		o := router.Options{Only: only, Skip: skip, Prefs: prefs}
+		if prefs.Learn {
+			if r, err := newRunner(); err == nil {
+				o.Hints = run.Learn(r.List())
+			}
+		}
+		p := router.Route(rows, work, sensitive || router.Sensitive(task), o)
 		plan = &p
 	}
 	if command == "run" {
@@ -273,13 +293,31 @@ func text(w io.Writer, rows []router.Row, plan *router.Plan) {
 	if plan == nil {
 		return
 	}
-	fmt.Fprintln(w, plan.Risk, plan.Decision)
+	class := plan.Work
+	if plan.Sensitive {
+		class += " sensitive"
+	}
+	fmt.Fprintln(w, class, plan.Decision)
 	for i, choice := range plan.Routes {
 		label := "Recommended"
 		if i > 0 {
 			label = "Alternative"
 		}
-		fmt.Fprintln(w, label, choice.Provider)
+		var notes []string
+		if choice.Split {
+			notes = append(notes, "the plan step may split the work into parts")
+		}
+		if choice.Pace != "" {
+			notes = append(notes, "quota pace "+choice.Pace)
+		}
+		if choice.Learned != "" {
+			notes = append(notes, "learned: "+choice.Learned)
+		}
+		label += " " + choice.Provider
+		if len(notes) > 0 {
+			label += " (" + strings.Join(notes, "; ") + ")"
+		}
+		fmt.Fprintln(w, label)
 		for _, s := range choice.Steps {
 			effort := ""
 			for _, v := range s.Target.Options {
@@ -326,7 +364,7 @@ func runNew(task, prompt, dir string, plan router.Plan, write, fallback, asJSON 
 	}
 	t.Prompt = prompt
 	if !asJSON {
-		fmt.Fprintf(stdout, "Task %s · %s · %s\n", t.ID, t.Risk, t.Provider)
+		fmt.Fprintf(stdout, "Task %s · %s · %s\n", t.ID, t.Class(), t.Provider)
 		if len(t.KeysRemoved) > 0 {
 			fmt.Fprintf(stdout, "Not passed to the steps: %s\n", strings.Join(t.KeysRemoved, ", "))
 		}
@@ -371,8 +409,17 @@ func printStep(w io.Writer, s run.StepRecord) {
 	if s.MovedFrom != "" {
 		note = " · moved from " + s.MovedFrom
 	}
+	if s.RaisedFrom != "" {
+		note += " · raised from " + s.RaisedFrom
+	}
 	if s.Failure != "" {
 		note += " · " + s.Failure
+	}
+	if s.Verdict != "" {
+		note += " · " + s.Verdict
+	}
+	if s.Part != "" {
+		note += "\n         part: " + s.Part
 	}
 	fmt.Fprintf(w, "  %-6s %-18s %s %s %s · ran on: %s · %s%s\n", s.Status, s.Role,
 		s.Target.ProviderInstanceID, s.Target.Model, effort, actual, s.Permission, note)
@@ -395,7 +442,7 @@ func runTasks(command, resume string, retryUncertain, asJSON bool, stdout, stder
 			return 0
 		}
 		if !asJSON {
-			fmt.Fprintf(stdout, "Task %s · %s · %s (resumed)\n", t.ID, t.Risk, t.Provider)
+			fmt.Fprintf(stdout, "Task %s · %s · %s (resumed)\n", t.ID, t.Class(), t.Provider)
 		}
 		return finish(r, t, retryUncertain, asJSON, stdout, stderr)
 	}
@@ -414,7 +461,7 @@ func runTasks(command, resume string, retryUncertain, asJSON bool, stdout, stder
 		fmt.Fprintln(stdout, "No tasks yet.")
 	}
 	for _, t := range tasks {
-		fmt.Fprintf(stdout, "%s  %-7s %-8s %s\n", t.ID, t.Status, t.Risk, t.Provider)
+		fmt.Fprintf(stdout, "%s  %-7s %-8s %s\n", t.ID, t.Status, t.Class(), t.Provider)
 		for _, s := range t.Steps {
 			printStep(stdout, s)
 		}
@@ -438,7 +485,7 @@ func catalog(args []string, source, dir string, unverified, asJSON bool, stdout,
 	}
 	table := func(c []router.Entry) {
 		for _, e := range c {
-			fmt.Fprintf(stdout, "%-12s architect %-20s lead %-20s implementer %s\n", e.Provider, e.Architect, e.Lead, e.Implementer)
+			fmt.Fprintf(stdout, "%-12s top %-18s strong %-18s daily %-18s light %s\n", e.Provider, e.Top, e.Strong, e.Daily, e.Light)
 		}
 	}
 	findings := func(fs []router.Finding) (blocking bool) {
@@ -448,8 +495,8 @@ func catalog(args []string, source, dir string, unverified, asJSON bool, stdout,
 				mark, blocking = "!", true
 			}
 			where := f.Provider
-			if f.Role != "" {
-				where += " " + f.Role + " " + f.Model
+			if f.Tier != "" {
+				where += " " + f.Tier + " " + f.Model
 			}
 			fmt.Fprintf(stdout, "%s %-10s %s: %s\n", mark, f.Kind, where, f.Detail)
 		}
@@ -501,9 +548,21 @@ func catalog(args []string, source, dir string, unverified, asJSON bool, stdout,
 			}
 		}
 		return 0
+	case "suggest":
+		c, changes := router.Suggest(router.Catalog, root)
+		if len(changes) == 0 {
+			fmt.Fprintln(stdout, "Nothing newer is listed for the models in use.")
+			return 0
+		}
+		findings(changes)
+		if err := router.StoreCandidate(dir, c); err != nil {
+			return fail("%v", err)
+		}
+		fmt.Fprintf(stdout, "Stored as the candidate. The active catalog is unchanged; run %s catalog apply to use it.\n", name)
+		return 0
 	case "set":
 		if len(args) != 4 {
-			return fail("catalog set needs <provider> <role> <model>")
+			return fail("catalog set needs <provider> <tier> <model>")
 		}
 		if err := router.SetCandidate(dir, args[1], args[2], args[3]); err != nil {
 			return fail("%v", err)
@@ -529,5 +588,49 @@ func catalog(args []string, source, dir string, unverified, asJSON bool, stdout,
 		table(router.Catalog)
 		return 0
 	}
-	return fail("unknown catalog command %q (choose from show, check, set, apply, rollback)", sub)
+	return fail("unknown catalog command %q (choose from show, check, suggest, set, apply, rollback)", sub)
+}
+
+func preferences(args []string, p router.Prefs, dir string, asJSON bool, stdout, stderr io.Writer) int {
+	fail := func(format string, a ...any) int {
+		fmt.Fprintf(stderr, name+": "+format+"\n", a...)
+		return 2
+	}
+	sub := "show"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "show":
+	case "set":
+		if len(args) != 3 {
+			return fail("prefs set needs <name> <value>; names: %s", strings.Join(router.PrefKeys, ", "))
+		}
+		if err := p.Set(args[1], args[2]); err != nil {
+			return fail("%v", err)
+		}
+		if err := router.SavePrefs(dir, p); err != nil {
+			return fail("%v", err)
+		}
+	case "reset":
+		p = router.DefaultPrefs()
+		if err := router.SavePrefs(dir, p); err != nil {
+			return fail("%v", err)
+		}
+	default:
+		return fail("unknown prefs command %q (choose from show, set, reset)", sub)
+	}
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		enc.Encode(p)
+		return 0
+	}
+	order := "catalog order"
+	if len(p.Order) > 0 {
+		order = strings.Join(p.Order, ", ")
+	}
+	fmt.Fprintf(stdout, "order         %s\nworkEffort    %s\ncheckEffort   %s\ndesignEffort  %s\nsplit         %v\ncrossCheck    %v\nescalate      %v\nlearn         %v\nshift         %v\n",
+		order, p.WorkEffort, p.CheckEffort, p.DesignEffort, p.Split, p.CrossCheck, p.Escalate, p.Learn, p.Shift)
+	return 0
 }

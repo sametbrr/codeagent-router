@@ -1,6 +1,7 @@
 package run
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -49,7 +50,7 @@ func step(provider, role, model, effort string) router.Step {
 }
 
 func plan() router.Plan {
-	return router.Plan{Risk: "standard", Decision: "ready", Routes: []router.Choice{
+	return router.Plan{Work: "large", Decision: "ready", Routes: []router.Choice{
 		{Provider: "claudeAgent", Mode: "normal", Steps: []router.Step{
 			step("claudeAgent", "plan_and_accept", "claude-sonnet-5-5", "medium"),
 			step("claudeAgent", "implement", "claude-haiku-5-5", "low")}},
@@ -255,5 +256,160 @@ func TestPromptReplacesTheTaskText(t *testing.T) {
 	}
 	if saved, err := r.Load(task.ID); err != nil || saved.Prompt != "tuned prompt" {
 		t.Errorf("prompt not recorded: %+v %v", saved, err)
+	}
+}
+
+// orchestrated is a large plan the way the router builds it: the strong
+// model plans, the daily model works, the strong model checks.
+func orchestrated() router.Plan {
+	workers := func(p, light, daily, strong string) map[string]router.Target {
+		return map[string]router.Target{"light": step(p, "", light, "low").Target, "daily": step(p, "", daily, "medium").Target, "strong": step(p, "", strong, "medium").Target}
+	}
+	return router.Plan{Work: "large", Decision: "ready", Routes: []router.Choice{
+		{Provider: "claudeAgent", Mode: "normal", Split: true, Escalate: true,
+			Workers: workers("claudeAgent", "haiku", "sonnet", "opus"),
+			Steps:   []router.Step{step("claudeAgent", "plan", "opus", "medium"), step("claudeAgent", "implement", "sonnet", "medium"), step("claudeAgent", "review", "opus", "medium")}},
+		{Provider: "codex", Mode: "normal", Split: true, Escalate: true,
+			Workers: workers("codex", "terra", "terra", "sol"),
+			Steps:   []router.Step{step("codex", "plan", "sol", "medium"), step("codex", "implement", "terra", "medium"), step("codex", "review", "sol", "medium")}},
+	}}
+}
+
+func answer(argv []string, text string) Result {
+	body, _ := json.Marshal(map[string]any{"result": text, "modelUsage": map[string]any{flagValue(argv, "--model"): map[string]any{}}})
+	return Result{Stdout: string(body)}
+}
+
+func trail(t *Task) string {
+	var out []string
+	for _, s := range t.Steps {
+		out = append(out, s.Role+" "+s.Target.Model)
+	}
+	return strings.Join(out, ", ")
+}
+
+func TestPlanSplitsTheWorkAmongSmallerModels(t *testing.T) {
+	f := &fake{reply: func(n int, argv []string) Result {
+		switch n {
+		case 1:
+			return answer(argv, "Scope: the filter.\nPART light: rename Query to Filter in api.go\n- PART daily: add the date filter to search.go, done when go test passes\n")
+		case 4:
+			return answer(argv, "Looks right.\nVERDICT: APPROVE")
+		}
+		return answer(argv, "done")
+	}}
+	r := f.runner(t)
+	task, _ := r.New("Add a date filter", "/work", orchestrated(), true, false)
+	if err := r.Continue(task, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := trail(task); got != "plan opus, implement haiku, implement sonnet, review opus" || task.Verdict != "approve" {
+		t.Fatalf("%s · %s", got, task.Verdict)
+	}
+	if p := flagValue(f.calls[0].argv, "-p"); !strings.Contains(p, "PART light:") {
+		t.Errorf("the plan step was not asked for parts:\n%s", p)
+	}
+	p := flagValue(f.calls[1].argv, "-p")
+	if !strings.Contains(p, "## Your part of the plan\nrename Query to Filter in api.go") || !strings.Contains(p, "only that part") || flagValue(f.calls[1].argv, "--permission-mode") != "acceptEdits" {
+		t.Errorf("the part was not handed over:\n%s", p)
+	}
+	// One piece of work is not split.
+	whole := &fake{reply: func(n int, argv []string) Result { return answer(argv, "PART daily: all of it\nVERDICT: APPROVE") }}
+	r = whole.runner(t)
+	task, _ = r.New("x", "/work", orchestrated(), true, false)
+	r.Continue(task, false, nil)
+	if got := trail(task); got != "plan opus, implement sonnet, review opus" {
+		t.Errorf("unsplit: %s", got)
+	}
+}
+
+func TestRejectedWorkIsFixedOneTierUp(t *testing.T) {
+	f := &fake{reply: func(n int, argv []string) Result {
+		if n == 3 || n == 5 {
+			return answer(argv, "api.go:4 misses the empty case\nVERDICT: CHANGES")
+		}
+		return answer(argv, "done")
+	}}
+	r := f.runner(t)
+	task, _ := r.New("x", "/work", orchestrated(), true, false)
+	if err := r.Continue(task, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	// One round: a second rejection is recorded and not fixed again.
+	if got := trail(task); got != "plan opus, implement sonnet, review opus, fix opus, review opus" || task.Verdict != "changes" || len(f.calls) != 5 {
+		t.Fatalf("%s · %s · %d calls", got, task.Verdict, len(f.calls))
+	}
+	if p := flagValue(f.calls[3].argv, "-p"); !strings.Contains(p, "misses the empty case") || flagValue(f.calls[3].argv, "--permission-mode") != "acceptEdits" {
+		t.Errorf("fix prompt:\n%s", p)
+	}
+}
+
+func TestFailedWorkIsRepeatedOneTierUp(t *testing.T) {
+	f := &fake{reply: func(n int, argv []string) Result {
+		if n == 2 {
+			return Result{Stdout: `{"result":"could not finish","is_error":true}`, ExitCode: 1}
+		}
+		return answer(argv, "VERDICT: APPROVE")
+	}}
+	r := f.runner(t)
+	task, _ := r.New("x", "/work", orchestrated(), true, false)
+	if err := r.Continue(task, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if s := task.Steps[1]; s.Target.Model != "opus" || s.RaisedFrom != "sonnet" || s.Status != Done || len(f.calls) != 4 {
+		t.Fatalf("%+v · %d calls", s, len(f.calls))
+	}
+	if p := flagValue(f.calls[2].argv, "-p"); !strings.Contains(p, "earlier attempt at this step by sonnet failed") {
+		t.Errorf("raised prompt:\n%s", p)
+	}
+}
+
+func TestSplitWorkMovesToAnotherProvider(t *testing.T) {
+	f := &fake{reply: func(n int, argv []string) Result {
+		switch {
+		case n == 1:
+			return answer(argv, "PART light: a\nPART daily: b")
+		case n == 3:
+			return Result{Stdout: "usage limit reached", ExitCode: 1}
+		case argv[0] == "codex":
+			return Result{Stdout: "VERDICT: APPROVE"}
+		}
+		return answer(argv, "done")
+	}}
+	r := f.runner(t)
+	task, _ := r.New("x", "/work", orchestrated(), true, true)
+	if err := r.Continue(task, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := trail(task); got != "plan opus, implement haiku, implement terra, review sol" || task.Steps[2].Part != "b" || task.Steps[2].MovedFrom != "claudeAgent" {
+		t.Fatalf("%s %+v", got, task.Steps[2])
+	}
+}
+
+func TestLearnFromPastTasks(t *testing.T) {
+	task := func(work, verdict string, raised bool) Task {
+		t := Task{Work: work, Status: Done, Steps: []StepRecord{{Role: "implement"}}}
+		if raised {
+			t.Steps[0].RaisedFrom = "sonnet"
+		}
+		if verdict != "" {
+			t.Steps = append(t.Steps, StepRecord{Role: "review", Verdict: verdict})
+		}
+		return t
+	}
+	var tasks []Task
+	for i := 0; i < 5; i++ {
+		tasks = append(tasks, task("large", "approve", false))
+	}
+	tasks = append(tasks, task("routine", "changes", false), task("routine", "", true), task("routine", "", false), task("routine", "", false))
+	tasks = append(tasks, task("light", "", false), task("light", "", true))
+	tasks = append(tasks, Task{Work: "hard", Status: Failed})
+	got := Learn(tasks)
+	if got["large"] != "trust" || got["routine"] != "raise" || len(got) != 2 {
+		t.Errorf("%v", got)
+	}
+	// One rejection ends the trust.
+	if got := Learn(append([]Task{task("large", "changes", false)}, tasks...)); got["large"] != "" {
+		t.Errorf("after a rejection: %v", got)
 	}
 }

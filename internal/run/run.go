@@ -63,6 +63,15 @@ type StepRecord struct {
 	// MovedFrom names the provider this step was planned on before a
 	// fallback moved it.
 	MovedFrom string `json:"movedFrom,omitempty"`
+	// Part is the piece of the plan this step does, and Tier the worker
+	// the plan gave it to, when the plan step split the work.
+	Part string `json:"part,omitempty"`
+	Tier string `json:"tier,omitempty"`
+	// RaisedFrom names the smaller model that failed at this step before
+	// it was repeated one tier up.
+	RaisedFrom string `json:"raisedFrom,omitempty"`
+	// Verdict is what a review concluded: "approve" or "changes".
+	Verdict string `json:"verdict,omitempty"`
 }
 
 // Task is the record of one run, kept under the tasks folder.
@@ -74,7 +83,9 @@ type Task struct {
 	Dir           string          `json:"dir"`
 	Task          string          `json:"task"`
 	Prompt        string          `json:"prompt,omitempty"` // sent instead of Task, which chose the plan
-	Risk          string          `json:"risk"`
+	Work          string          `json:"work,omitempty"`
+	Sensitive     bool            `json:"sensitive,omitempty"`
+	Risk          string          `json:"risk,omitempty"` // records written before 0.3.0
 	Write         bool            `json:"write"`
 	Fallback      bool            `json:"fallback"`
 	Status        string          `json:"status"` // running, done, failed
@@ -82,6 +93,25 @@ type Task struct {
 	Steps         []StepRecord    `json:"steps"`
 	Alternatives  []router.Choice `json:"alternatives,omitempty"`
 	KeysRemoved   []string        `json:"apiKeysRemoved,omitempty"`
+	// Split, Escalate and Workers come from the plan: whether the plan step
+	// divides the work, whether a step is repeated one tier up, and the
+	// targets that takes.
+	Split    bool                     `json:"split,omitempty"`
+	Escalate bool                     `json:"escalate,omitempty"`
+	Workers  map[string]router.Target `json:"workers,omitempty"`
+	// Verdict is the last review's conclusion.
+	Verdict string `json:"verdict,omitempty"`
+}
+
+// Class names the kind of work for display.
+func (t Task) Class() string {
+	switch {
+	case t.Work == "":
+		return t.Risk
+	case t.Sensitive:
+		return t.Work + "+"
+	}
+	return t.Work
 }
 
 // Result is what a provider program returned.
@@ -105,7 +135,9 @@ type Runner struct {
 // TasksDir is where task records are kept, under the home directory.
 func TasksDir(home string) string { return filepath.Join(home, ".codeagent-router", "tasks") }
 
-func readOnly(role string) bool { return role != "implement" && role != "implement_and_test" }
+func readOnly(role string) bool {
+	return role != "implement" && role != "implement_and_test" && role != "fix"
+}
 
 // New creates the record for a plan's first route. Nothing is started.
 func (r Runner) New(task, dir string, plan router.Plan, write, fallback bool) (*Task, error) {
@@ -122,9 +154,10 @@ func (r Runner) New(task, dir string, plan router.Plan, write, fallback bool) (*
 		SchemaVersion: 1,
 		ID:            now.Format("20060102-150405") + "-" + hex.EncodeToString(suffix),
 		CreatedAt:     now.Format(time.RFC3339),
-		Dir:           dir, Task: task, Risk: plan.Risk, Write: write, Fallback: fallback,
+		Dir:           dir, Task: task, Work: plan.Work, Sensitive: plan.Sensitive, Write: write, Fallback: fallback,
 		Status: Running, Provider: plan.Routes[0].Provider,
 		Alternatives: plan.Routes[1:],
+		Split:        plan.Routes[0].Split, Escalate: plan.Routes[0].Escalate, Workers: plan.Routes[0].Workers,
 	}
 	for _, s := range plan.Routes[0].Steps {
 		t.Steps = append(t.Steps, r.record(s, write))
@@ -221,6 +254,15 @@ func (r Runner) Continue(t *Task, retryUncertain bool, progress func(StepRecord)
 		}
 		r.step(t, i)
 		s.FinishedAt = r.Now().UTC().Format(time.RFC3339)
+		if s.Status == Done {
+			switch s.Role {
+			case "plan":
+				t.split(i)
+			case "review":
+				t.judge(i)
+			}
+		}
+		s = &t.Steps[i] // the steps may have moved
 		if err := r.save(t); err != nil {
 			return err
 		}
@@ -237,6 +279,10 @@ func (r Runner) Continue(t *Task, retryUncertain bool, progress func(StepRecord)
 			i-- // the same step, now on the next provider
 			continue
 		}
+		if t.raise(i) {
+			i-- // the same step, one tier up
+			continue
+		}
 		t.Status = Failed
 		r.save(t)
 		return fmt.Errorf("step %d (%s) on %s failed: %s", i+1, s.Role, s.Target.ProviderInstanceID, s.Failure)
@@ -245,25 +291,123 @@ func (r Runner) Continue(t *Task, retryUncertain bool, progress func(StepRecord)
 	return r.save(t)
 }
 
+// maxParts limits how many parts a plan may divide the work into.
+const maxParts = 8
+
+var partRe = regexp.MustCompile(`(?m)^[\s>*-]*PART\s+(light|daily)\s*:\s*(.+?)\s*$`)
+
+// split replaces the single implement step after a plan with one step per
+// part the plan named, each on the worker of its tier. A plan that names
+// fewer than two parts leaves the step as it is.
+func (t *Task) split(index int) {
+	if !t.Split || index+1 >= len(t.Steps) || t.Steps[index+1].Role != "implement" || t.Steps[index+1].Part != "" {
+		return
+	}
+	parts := partRe.FindAllStringSubmatch(t.Steps[index].Output, maxParts+1)
+	if len(parts) < 2 || len(parts) > maxParts {
+		return
+	}
+	whole := t.Steps[index+1]
+	steps := slices.Clone(t.Steps[:index+1])
+	for _, m := range parts {
+		s := whole
+		s.Tier, s.Part = m[1], m[2]
+		if target, ok := t.Workers[s.Tier]; ok {
+			s.Target = target
+		}
+		steps = append(steps, s)
+	}
+	t.Steps = append(steps, t.Steps[index+2:]...)
+}
+
+var verdictRe = regexp.MustCompile(`(?i)VERDICT:\s*\**\s*(APPROVE|CHANGES)`)
+
+// upper names the target one tier above the one a step ran on.
+func (t *Task) upper(s StepRecord) (router.Target, bool) {
+	tier := "strong"
+	if s.Tier == "light" || (s.Tier == "" && t.Work == "light") {
+		tier = "daily"
+	}
+	target, ok := t.Workers[tier]
+	return target, ok && target.Model != s.Target.Model
+}
+
+// judge reads a review's verdict. The first time a review asks for changes,
+// a fix step one tier above the work and a second review are added.
+func (t *Task) judge(index int) {
+	s := &t.Steps[index]
+	if m := verdictRe.FindAllStringSubmatch(s.Output, -1); m != nil {
+		s.Verdict = strings.ToLower(m[len(m)-1][1])
+	}
+	t.Verdict = s.Verdict
+	if s.Verdict != "changes" || !t.Escalate || index != len(t.Steps)-1 {
+		return
+	}
+	var worked StepRecord
+	for _, w := range t.Steps[:index] {
+		if w.Role == "fix" {
+			return // one round only
+		}
+		if !readOnly(w.Role) {
+			worked = w
+		}
+	}
+	target, ok := t.upper(worked)
+	if worked.Role == "" || !ok {
+		return
+	}
+	t.Steps = append(t.Steps,
+		StepRecord{Role: "fix", Target: target, Status: Pending, Permission: worked.Permission},
+		StepRecord{Role: "review", Target: s.Target, Status: Pending, Permission: "read-only"})
+}
+
+// raise moves a step that failed for a reason other than quota or access to
+// the worker one tier up, once.
+func (t *Task) raise(index int) bool {
+	s := &t.Steps[index]
+	if !t.Escalate || readOnly(s.Role) || s.Role == "fix" || s.Failure != Other || s.ExitCode == nil || s.RaisedFrom != "" {
+		return false
+	}
+	target, ok := t.upper(*s)
+	if !ok {
+		return false
+	}
+	s.RaisedFrom, s.Target, s.Status = s.Target.Model, target, Pending
+	return true
+}
+
 // fallback moves the steps from index on to the next alternative provider.
 // Steps already done stay where they ran.
 func (r Runner) fallback(t *Task, index int) bool {
 	failed := t.Steps[index].Target.ProviderInstanceID
+next:
 	for len(t.Alternatives) > 0 {
 		alt := t.Alternatives[0]
 		t.Alternatives = t.Alternatives[1:]
-		if alt.Provider == failed || len(alt.Steps) != len(t.Steps) {
+		if alt.Provider == failed {
 			continue
 		}
-		for i := index; i < len(t.Steps); i++ {
-			if t.Steps[i].Target.ProviderInstanceID != failed {
+		moved := slices.Clone(t.Steps)
+		for i := index; i < len(moved); i++ {
+			s := moved[i]
+			if s.Target.ProviderInstanceID != failed {
 				continue // a reviewer on another provider is kept
 			}
-			rec := r.record(alt.Steps[i], t.Write)
-			rec.MovedFrom = failed
-			t.Steps[i] = rec
+			target, ok := alt.Workers[s.Tier]
+			if s.Role == "fix" {
+				target, ok = alt.Workers["strong"]
+			}
+			if !ok {
+				j := slices.IndexFunc(alt.Steps, func(a router.Step) bool { return a.Role == s.Role })
+				if j < 0 {
+					continue next
+				}
+				target = alt.Steps[j].Target
+			}
+			moved[i] = StepRecord{Role: s.Role, Target: target, Status: Pending, Permission: s.Permission,
+				MovedFrom: failed, Part: s.Part, Tier: s.Tier}
 		}
-		t.Provider = alt.Provider
+		t.Steps, t.Provider, t.Workers = moved, alt.Provider, alt.Workers
 		return true
 	}
 	return false
@@ -430,6 +574,9 @@ func prompt(t *Task, index int) string {
 			fmt.Fprintf(&b, "## Result of the earlier %q step\n%s\n\n", t.Steps[i].Role, clip(out, 8000))
 		}
 	}
+	if s.Part != "" {
+		fmt.Fprintf(&b, "## Your part of the plan\n%s\n\n", s.Part)
+	}
 	b.WriteString("## Your part\n")
 	// The program reads the user's own instruction files, which may ask it to
 	// plan or hand over work. This step is already the result of that.
@@ -437,17 +584,79 @@ func prompt(t *Task, index int) string {
 	if s.MovedFrom != "" {
 		fmt.Fprintf(&b, "An earlier attempt at this step on %s stopped when its quota ran out. Look at the working tree first and do not repeat a change that is already there.\n", s.MovedFrom)
 	}
+	if s.RaisedFrom != "" {
+		fmt.Fprintf(&b, "An earlier attempt at this step by %s failed. Look at the working tree first: keep what is right, and do not repeat a change that is already there.\n", s.RaisedFrom)
+	}
 	switch s.Role {
 	case "plan", "plan_and_accept":
 		b.WriteString("Plan this task. Read what you need; do not change any file.\n\n## Output\n- Scope: what will change and what will not\n- Files allowed to change\n- Risks\n- Acceptance checks: commands or observations that show the task is done\n")
+		if t.Split && s.Role == "plan" {
+			fmt.Fprintf(&b, "\nSmaller models do the work, one after another in the same folder, and each sees this plan. If the work divides into independent parts, end with one line per part, in the order to do them, at most %d:\nPART light: <a part with nothing to decide, such as a rename, a text or a mechanical edit>\nPART daily: <a part that needs judgement>\nSay in each line which files it touches and how to tell it is done. Leave the lines out when the work is one piece.\n", maxParts)
+		}
 	case "review":
 		b.WriteString("Review the work above against the task. Read only; do not change any file.\n\n## Output\nFindings ordered by severity, each with file and line, then one last line: VERDICT: APPROVE or VERDICT: CHANGES.\n")
+	case "fix":
+		b.WriteString("The review above asked for changes. Make them, and only them. Run the acceptance checks.\n\n## Output\nFiles changed, checks run with their results, and any finding you did not act on with the reason.\n")
 	default:
+		scope := "Carry out the task."
+		if s.Part != "" {
+			scope = "Carry out your part of the plan, and only that part."
+		}
 		if s.Permission == "write" {
-			b.WriteString("Carry out the task. Change only the files the plan allows, or the fewest files needed when there is no plan. Run the acceptance checks.\n\n## Output\nFiles changed, checks run with their results, and anything left open.\n")
+			b.WriteString(scope + " Change only the files the plan allows, or the fewest files needed when there is no plan. Run the acceptance checks.\n\n## Output\nFiles changed, checks run with their results, and anything left open.\n")
 		} else {
-			b.WriteString("You may not change files in this run. Describe the exact change as a patch.\n\n## Output\nA unified diff per file, then the checks to run afterwards.\n")
+			b.WriteString("You may not change files in this run. " + scope + " Describe the exact change as a patch.\n\n## Output\nA unified diff per file, then the checks to run afterwards.\n")
 		}
 	}
 	return b.String()
+}
+
+// Learn reads how the latest tasks of each work class went. "raise" means
+// half or more of them needed a stronger model or were sent back by the
+// review; "trust" means the reviews of large work kept approving.
+func Learn(tasks []Task) map[string]string {
+	type tally struct{ seen, trouble, reviewed, clean int }
+	classes := map[string]*tally{}
+	for _, t := range tasks { // newest first
+		if t.Status != Done || t.Work == "" {
+			continue
+		}
+		c := classes[t.Work]
+		if c == nil {
+			c = &tally{}
+			classes[t.Work] = c
+		}
+		if c.seen == 10 {
+			continue
+		}
+		c.seen++
+		trouble, verdict := false, ""
+		for _, s := range t.Steps {
+			if s.RaisedFrom != "" {
+				trouble = true
+			}
+			if s.Role == "review" && verdict == "" {
+				verdict = s.Verdict
+			}
+		}
+		if verdict != "" {
+			c.reviewed++
+		}
+		switch {
+		case trouble || verdict == "changes":
+			c.trouble++
+		case verdict == "approve":
+			c.clean++
+		}
+	}
+	hints := map[string]string{}
+	for work, c := range classes {
+		switch {
+		case c.seen >= 4 && c.trouble*2 >= c.seen:
+			hints[work] = "raise"
+		case work == "large" && c.reviewed >= 5 && c.clean == c.reviewed && c.trouble == 0:
+			hints[work] = "trust"
+		}
+	}
+	return hints
 }

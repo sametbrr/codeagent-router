@@ -26,12 +26,17 @@ Tek bir binary'dir; ağ, API anahtarı ve sürekli çalışan servis gerektirmez
 - **T3 Code olmadan da çalışır** — T3 Code'da bir sağlayıcının kaydı yoksa ama programı (`claude`, `codex`, `agy`) kuruluysa, sağlayıcı en sona planlanır ve kotası bilinmiyor olarak gösterilir. Çok eski ölçülmüş kota da böyledir; ancak son ölçümde bitmiş ve henüz yenilenmemişse bitmiş sayılır.
 - **Eski veri kullanılmaz** — 15 dakikadan eski ya da yenilenme zamanı geçmiş kayıt dikkate alınmaz.
 - **Ekonomi ve rezerv seviyeleri** — en dar pencerede kalan %30 ve altı ekonomi, %10 ve altı rezerv sayılır.
-- **Riske göre plan** — küçük işlerde tek model, standart işlerde bir uzman ile bir uygulayıcı, kritik işlerde bunlara ek bağımsız inceleme.
+- **İşin türüne göre plan** — hafif iş hafif modele, rutin iş günlük modele gider. Büyük ve zor işi büyük model yönetir: planlar, işi küçük modellere parçalara böler ve sonucu kontrol eder. Hassas iş her zaman kontrolle biter.
+- **Büyük model yönetir, küçük modeller çalışır** — plan adımı en çok 8 parça belirleyip her birini hafif ya da günlük modele verebilir. Parçalar aynı klasörde sırayla çalışır.
+- **Ters gidince bir üst kademe** — başarısız olan adımı bir üst model tekrarlar; kontrolün reddettiği işi o düzeltir ve kontrol bir kez daha yapılır.
+- **Geçmiş görevlerden öğrenir** — görevleri sık sık daha güçlü model gerektiren sınıf bir üst kademeye çıkar; kontrolleri hep onaylanan büyük işte kontrol atlanır.
+- **Kota hızını izler** — haftalık kota bolsa büyük ve zor işi en güçlü model kontrol eder; azaldığında rutin iş hafif modele geçer.
+- **Tercihleriniz tek dosyada** — sağlayıcı sırası, eforlar ve yukarıdaki davranışların her biri programa dokunmadan `prefs set` ile değişir.
 - **Ajan skill'i** — `skills/codeagent-router`, bir ajanın aynı kurallarla görev planlamasını ya da dağıtmasını sağlar.
 - **Planı yürütür** — `run`, her adımı planlanan model ve eforla `claude`, `codex` ya da `agy` içinde başlatır; `--write` verilmedikçe salt okunurdur ve neyin istendiğini, sağlayıcının neyi bildirdiğini kaydeder.
 - **API anahtarı değil abonelik** — API anahtarı değişkenleri adımlardan çıkarılır ve kayıtta listelenir.
 - **Yedek sağlayıcı ve devam** — `--fallback` ile kota bitince adım sıradaki sağlayıcıya geçer; biten adımlar iki kez çalışmaz, yarıda kesilen yazma adımı `--retry-uncertain` olmadan tekrarlanmaz.
-- **Model kataloğu** — her rolün arkasındaki model, denetlenen bir aday üzerinden değiştirilir ve geri alınabilir.
+- **Model kataloğu** — her kademenin modeli, kontrolden geçen bir aday üzerinden değiştirilir ve geri alınabilir; `catalog suggest`, daha yeni bir model listelendiğinde geçişi hazırlar.
 - **`status` ve `plan` hiçbir şey saklamaz** — yalnızca `run` kayıt tutar; kayıt görev metnini içerir ve `~/.codeagent-router/tasks` altındadır.
 
 ---
@@ -78,7 +83,7 @@ codeagent-router status                                   # sağlayıcı başın
 codeagent-router plan "Tidy the dashboard filters"
 codeagent-router plan "Check the payment callback" --json
 codeagent-router plan "Logo label" --only claudeAgent
-codeagent-router plan "Report check" --skip codex --risk critical
+codeagent-router plan "Report check" --skip codex --work hard --sensitive
 echo "task text" | codeagent-router plan -                # metni kabuk geçmişine yazmaz
 
 codeagent-router run "Explain the retry logic in api/client.go"    # salt okunur adımlar
@@ -88,11 +93,18 @@ codeagent-router run "Tidy the filters" --write --fallback          # kota bitin
 codeagent-router run --resume 20261221-145935-81486d                # duran görevi sürdür
 codeagent-router tasks                                              # kayıtlı görevler ve adımları
 
-codeagent-router catalog show                                       # rol başına modeller
+codeagent-router catalog show                                       # kademe başına modeller
 codeagent-router catalog check                                      # T3 Code'un listelediğiyle karşılaştır
-codeagent-router catalog set codex implementer gpt-6.1-terra        # aday hazırla
+codeagent-router catalog suggest                                    # listelenen yeni modellerle aday hazırla
+codeagent-router catalog set codex light gpt-6.1-terra              # adayı elle hazırla
 codeagent-router catalog apply                                      # kontrol geçerse kullan
 codeagent-router catalog rollback                                   # önceki kataloğa dön
+
+codeagent-router prefs                                              # tercihleriniz
+codeagent-router prefs set order codex,claudeAgent                  # önce Codex planlansın
+codeagent-router prefs set checkEffort high                         # kontroller high ile
+codeagent-router prefs set split false                              # parça yok: işi tek model yapar
+codeagent-router prefs reset                                        # varsayılanlara dön
 ```
 
 Ajan oturumunda: plan almak için `$codeagent-router ile bu görevi yalnızca planla`, dağıtmak için `$codeagent-router ile bu görevi ajanlara dağıt ve kontrol et`. Kullanılan host ve izinler delegasyonu desteklemelidir.
@@ -105,9 +117,39 @@ Ajan oturumunda: plan almak için `$codeagent-router ile bu görevi yalnızca pl
 
 1. Yerel T3 Code önbelleğindeki `claudeAgent`, `codex` ve `antigravity` JSON dosyalarını okur. Claude için genel pencereyi ve varsa oturumu kullanır. Codex için oturum ve haftalık pencerenin ikisi de gerekir.
 2. Sağlayıcıları sıralar: önce normal kapasitedeki Claude ve Codex, sonra aynı ikisi ekonomi modunda, en son Antigravity. Sağlayıcılar arasında yüzdeler toplanmaz.
-3. Riski basit sözcük kurallarıyla tahmin eder. Kritik olarak tespit edilen görev düşürülemez. Bilinmeyen hedef ya da desteklenmeyen efor seviyesi atlanır.
+3. İşin sınıfına göre modelleri seçer:
+
+   | İş | Claude | Codex |
+   |---|---|---|
+   | `light`: yazım hatası, yeniden adlandırma, tek satırlık değişiklik | Haiku `low` | Terra `low` |
+   | `routine`: sebebi belli düzeltme, küçük özellik | Sonnet `medium` | Terra `medium` |
+   | `large`: sınırları net büyük özellik | Opus `medium` planlar ve böler, parçaları Haiku ve Sonnet yapar, Opus `medium` ile kontrol eder | Sol `medium` planlar ve böler, parçaları Terra yapar, Sol `medium` ile kontrol eder |
+   | `hard`: kök neden belirsiz ya da tasarım açık | Fable `high` tasarlar ve böler, parçaları Haiku ve Sonnet yapar, Opus `medium` ile kontrol eder | Astra `high` tasarlar ve böler, parçaları Terra yapar, Sol `medium` ile kontrol eder |
+
+   Her sağlayıcı dört kademeyi doldurur: en güçlü (Fable, Astra), güçlü (Opus, Sol), günlük (Sonnet, Terra) ve hafif (Haiku, Terra). Sınıfı çağıran `--work` ile verir; verilmezse görev metni belirler ve varsayılan `routine` olur. Para, canlı veri, yetki, yayın ve silme işi hassas yapar (`--sensitive` ya da metinden tespit): sona güçlü modelin yaptığı bir kontrol eklenir, iş Claude'da çalışıyorsa ve Codex'in kotası varsa kontrolü Codex yapar; model değişmez. Kotanın %30'u ya da azı kaldığında iş `low` ile yapılır. Kota bu kadar azaldığında, sağlayıcı en güçlü modeli sunmadığında ya da Claude'un yalnız Fable için tuttuğu pencerede %10 ya da azı kaldığında tasarımı güçlü model yapar. Eşleşmeler üreticilerin önerilerine ve yazarın alışkanlığına dayanır; ölçüm değildir.
+
+   Bu tabloyu üç şey değiştirir; biri devreye girdiğinde plan bunu yazar:
+
+   - **Kota hızı.** Günlük hedef, kalan haftalık yüzdeden 10 puan düşülüp yenilenmeye kalan güne bölünerek bulunur. Günde 18 puan ve üstünde büyük ve zor işi en güçlü model kontrol eder; 6 ve altında rutin iş hafif modele gider ve tasarımı güçlü model yapar.
+   - **Geçmiş görevler.** Bir sınıfın biten son 10 görevinden en az 4'ü varsa ve yarısı ya da fazlası daha güçlü model gerektirdiyse ya da kontrolden geri döndüyse, o sınıf bir üst kademede çalışır. Kontrol edilen son 5 `large` görevin hepsi onaylandıysa kontrol atlanır; hassas iş ve `hard` iş kontrolü korur.
+   - **Tercihler.** `~/.codeagent-router/preferences.json`, `prefs set` ile değişir:
+
+     | Ad | Varsayılan | Anlamı |
+     |---|---|---|
+     | `order` | katalog sırası | Sağlayıcılar, en çok tercih edilen önce |
+     | `workEffort` | `medium` | İşin yapıldığı efor |
+     | `checkEffort` | `medium` | Kontrolün ve büyük işi bölmenin eforu |
+     | `designEffort` | `high` | Zor işin tasarlandığı efor |
+     | `split` | `true` | Plan adımı işi parçalara bölebilir |
+     | `crossCheck` | `true` | Claude'da yapılan hassas işi Codex kontrol eder |
+     | `escalate` | `true` | Başarısız ya da reddedilen adım bir üst kademede tekrarlanır |
+     | `learn` | `true` | Geçmiş görevler sınıfın kademesini ya da kontrolünü değiştirir |
+     | `shift` | `true` | Kota hızı işi kademeler arasında kaydırır |
+
+   Bilinmeyen hedef ya da desteklenmeyen efor seviyesi atlanır.
 4. Planı yazdırır. `status` ve `plan` hiçbir şey başlatmaz.
 5. `run`, planı sağlayıcının kendi programında adım adım yürütür ve her adıma öncekilerin sonucunu aktarır. Plan ve inceleme adımları her zaman salt okunurdur. Bir koşunun içinden başlatılan ikinci koşu reddedilir.
+6. Orkestrayı program yönetir: adımları başlatır, sonuçları aktarır, kaydı tutar. Düşünme işini iki uçta büyük model yapar. Planı `PART light: …` ve `PART daily: …` gibi satırlarla bittiğinde her parça o kademenin modelinde ayrı bir adım olur; bu satırlar yoksa iş tek adım kalır. Kota ya da erişim dışında bir nedenle başarısız olan adımı bir üst model bir kez tekrarlar. Kontrol `VERDICT: CHANGES` ile bittiğinde bulduklarını bir üst model düzeltir ve kontrol bir kez daha çalışır; ikinci ret kaydedilir ve size bırakılır.
 
 Günlük hedef, kalan haftalık yüzdeden 10 puan düşülüp kalan güne bölünerek bulunur. Bu bir göstergedir, ölçülmüş görev maliyeti değildir.
 

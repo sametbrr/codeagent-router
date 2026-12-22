@@ -8,19 +8,23 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 )
 
-// Entry names the effort option and the three models a provider offers.
+// Entry names the effort option and the models a provider offers, one per
+// tier: Top is the strongest and scarcest, Strong designs and reviews, Daily
+// does the work and Light does the small things.
 type Entry struct {
 	Provider    string
 	EffortField string
-	Architect   string
-	Lead        string
-	Implementer string
+	Top         string
+	Strong      string
+	Daily       string
+	Light       string
 
 	// Program is the provider's command-line program.
 	Program string
@@ -28,9 +32,20 @@ type Entry struct {
 
 // Catalog lists the providers in order of preference.
 var Catalog = []Entry{
-	{"claudeAgent", "effort", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude"},
-	{"codex", "reasoningEffort", "gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.2-sol", "codex"},
-	{"antigravity", "thought_level", "gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-helium", "agy"},
+	{"claudeAgent", "effort", "claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude"},
+	{"codex", "reasoningEffort", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-terra", "codex"},
+	{"antigravity", "thought_level", "gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-helium", "agy"},
+}
+
+// models lists the models of an entry once each, strongest first.
+func (e Entry) models() []string {
+	var out []string
+	for _, m := range []string{e.Top, e.Strong, e.Daily, e.Light} {
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // StateInstalled marks a provider whose program is on this machine but whose
@@ -60,7 +75,7 @@ func Discover(provider, root string, now time.Time, lookPath func(string) (strin
 		row.State = StateInstalled
 	}
 	row.Models = map[string][]string{}
-	for _, m := range []string{cat.Architect, cat.Lead, cat.Implementer} {
+	for _, m := range cat.models() {
 		row.Models[m] = []string{"low", "medium", "high"}
 	}
 	return row
@@ -87,6 +102,9 @@ type Row struct {
 	// divided by the days until the reset.
 	WeeklyPointsPerDay *float64 `json:"weekly_points_per_day,omitempty"`
 	Checked            string   `json:"checked,omitempty"`
+	// TopLeft is the percentage left in the window the top model has to
+	// itself, when the provider keeps one.
+	TopLeft *float64 `json:"top_left,omitempty"`
 	// Models maps a model slug to the effort levels it accepts.
 	Models map[string][]string `json:"-"`
 }
@@ -109,14 +127,31 @@ type Choice struct {
 	Provider string `json:"provider"`
 	Mode     string `json:"mode"`
 	Steps    []Step `json:"steps"`
+	// Pace is "tight" or "generous" when the speed the weekly quota is
+	// spent at moved a step to another tier.
+	Pace string `json:"pace,omitempty"`
+	// Learned is "raise" or "trust" when past tasks of this class changed
+	// the plan.
+	Learned string `json:"learned,omitempty"`
+	// Split says the plan step divides the work into parts, each done by
+	// the worker of the tier the plan names.
+	Split bool `json:"split,omitempty"`
+	// Escalate says a failed or rejected step is repeated one tier up.
+	Escalate bool `json:"escalate,omitempty"`
+	// Workers are the targets for parts and for escalation, by tier:
+	// light, daily and strong.
+	Workers map[string]Target `json:"workers,omitempty"`
 }
 
 // Plan is the result of routing a task. The first route is the
 // recommendation; the rest are alternatives.
 type Plan struct {
-	Risk     string   `json:"risk"`
-	Decision string   `json:"decision"`
-	Routes   []Choice `json:"routes"`
+	Work string `json:"work"`
+	// Sensitive marks work on money, live data, permissions, releases or
+	// deletion. It adds a review and changes no model.
+	Sensitive bool     `json:"sensitive"`
+	Decision  string   `json:"decision"`
+	Routes    []Choice `json:"routes"`
 }
 
 // CacheDir is where T3 Code writes the provider records.
@@ -273,6 +308,11 @@ func inspect(provider, root string, now time.Time) (Row, error) {
 			return row, errBad
 		}
 		if provider == "claudeAgent" && id == "seven_day_fable" {
+			// The top model's own window does not decide the provider's state.
+			if used, ok := w["usedPercent"].(float64); ok && used >= 0 && used <= 100 {
+				left := 100 - used
+				row.TopLeft = &left
+			}
 			continue
 		}
 		used, ok := w["usedPercent"].(float64)
@@ -382,16 +422,24 @@ func inspect(provider, root string, now time.Time) (Row, error) {
 	return row, nil
 }
 
-var criticalWords = []string{
+// Works are the classes of work a plan is made for, from least to most
+// demanding. The caller judges the class; the wording is only a fallback.
+var Works = []string{"light", "routine", "large", "hard"}
+
+var sensitiveWords = []string{
 	"ödeme", "odeme", "narpay", "tahsil", "stok", "bakiye", "kredi", "fatura",
 	"taksit", "payment", "canlı", "migration", "silme", "yetki", "auth",
 	"deploy", "güvenlik", "refund",
 }
 
-// criticalWholeWords count only when no letter or digit follows them.
-var criticalWholeWords = []string{"production", "prod", "sil"}
+// sensitiveWholeWords count only when no letter or digit follows them.
+var sensitiveWholeWords = []string{"production", "prod", "sil"}
 
-var smallWords = []string{"yazım", "imla", "etiket", "typo", "metin düzelt", "renk değiştir"}
+// hardWords hint at work whose cause or design is not settled yet.
+var hardWords = []string{
+	"kök neden", "root cause", "belirsiz", "neden olduğu bilinm", "mimari", "architecture",
+	"yeniden tasarla", "redesign", "intermittent", "arada bir",
+}
 
 func endsWord(text, word string) bool {
 	for from := 0; ; {
@@ -411,26 +459,54 @@ func endsWord(text, word string) bool {
 	}
 }
 
-// Classify estimates the risk of a task from its wording: "critical",
-// "small" or "standard".
+// Classify estimates the class of a task from its wording when the caller
+// names none: "hard" on a sign of an open cause or design, else "routine".
 func Classify(task string) string {
 	t := strings.ReplaceAll(strings.ToLower(task), "\u0307", "")
-	for _, w := range criticalWords {
+	for _, w := range hardWords {
 		if strings.Contains(t, w) {
-			return "critical"
+			return "hard"
 		}
 	}
-	for _, w := range criticalWholeWords {
+	return "routine"
+}
+
+// Sensitive reports wording about money, live data, permissions, releases
+// or deletion.
+func Sensitive(task string) bool {
+	t := strings.ReplaceAll(strings.ToLower(task), "\u0307", "")
+	for _, w := range sensitiveWords {
+		if strings.Contains(t, w) {
+			return true
+		}
+	}
+	for _, w := range sensitiveWholeWords {
 		if endsWord(t, w) {
-			return "critical"
+			return true
 		}
 	}
-	for _, w := range smallWords {
-		if strings.Contains(t, w) {
-			return "small"
-		}
-	}
-	return "standard"
+	return false
+}
+
+// topReserve is the percentage of its own window the top model keeps
+// unused: at or below it the strong model takes its place.
+const topReserve = 10
+
+// The weekly quota left, less a reserve, divided by the days to the reset
+// gives the points a day can spend. An even week is about 14 a day.
+const (
+	tightPace    = 6  // at or below: routine work moves to the light model
+	generousPace = 18 // at or above: the top model checks large and hard work
+)
+
+// Options narrow and tune a plan.
+type Options struct {
+	Only  string   // limit the plan to one provider
+	Skip  []string // providers to leave out
+	Prefs Prefs
+	// Hints are learned from past tasks, by work class: "raise" moves the
+	// work one tier up, "trust" drops the check of large work.
+	Hints map[string]string
 }
 
 func step(row Row, role, model, effort string) *Step {
@@ -453,75 +529,131 @@ func quotaUnknown(r Row) bool {
 	return r.State == StateInstalled || (r.State == "stale" && len(r.Models) > 0)
 }
 
-// Route builds the plan for a task of the given risk. only limits the plan
-// to one provider; skip leaves providers out.
-func Route(rows []Row, risk, only string, skip []string) Plan {
+// Route builds the plan for a class of work. Light work goes to the light
+// model at low effort and routine work to the daily model. Large work is
+// split by the strong model, done by the smaller ones and checked by the
+// strong one; hard work is designed by the top model first. Sensitive work
+// always ends with a check, by another provider when one has quota. With
+// little quota left the work is done at low effort and the strong model
+// stands in for the top one.
+func Route(rows []Row, work string, sensitive bool, o Options) Plan {
+	p := o.Prefs
 	skipped := map[string]bool{}
-	for _, s := range skip {
+	for _, s := range o.Skip {
 		skipped[s] = true
 	}
 	var valid []Row
 	for _, r := range rows {
-		if (only == "" || r.Provider == only) && !skipped[r.Provider] &&
+		if (o.Only == "" || r.Provider == o.Only) && !skipped[r.Provider] &&
 			(r.State == "normal" || r.State == "eco" || quotaUnknown(r)) {
 			valid = append(valid, r)
 		}
 	}
 	rank := func(r Row) int {
-		_, idx := entry(r.Provider)
-		n := idx
+		_, n := entry(r.Provider)
+		n += len(p.Order)
+		if i := slices.Index(p.Order, r.Provider); i >= 0 {
+			n = i
+		} else if r.Provider == "antigravity" {
+			n += 5000 // last unless the user's order names it
+		}
 		switch {
 		case r.State == "eco":
-			n += 10
+			n += 1000
 		case quotaUnknown(r):
-			n += 20
-		}
-		if r.Provider == "antigravity" {
-			n += 100
+			n += 2000
 		}
 		return n
 	}
 	sort.SliceStable(valid, func(i, j int) bool { return rank(valid[i]) < rank(valid[j]) })
 
-	plan := Plan{Risk: risk, Decision: "wait", Routes: []Choice{}}
+	hint := ""
+	if p.Learn {
+		hint = o.Hints[work]
+	}
+	plan := Plan{Work: work, Sensitive: sensitive, Decision: "wait", Routes: []Choice{}}
 	for _, r := range valid {
 		cat, _ := entry(r.Provider)
-		var stages []*Step
-		switch risk {
-		case "small":
-			stages = []*Step{step(r, "implement_and_test", cat.Implementer, "low")}
-		case "critical":
-			reviewer := r
-			if r.Provider == "claudeAgent" {
+		choice := Choice{Provider: r.Provider, Mode: r.State, Escalate: p.Escalate}
+		effort := p.WorkEffort
+		if r.State == "eco" {
+			effort = "low"
+		}
+		pace := ""
+		if p.Shift && r.State == "normal" && r.WeeklyPointsPerDay != nil {
+			switch v := *r.WeeklyPointsPerDay; {
+			case v <= tightPace:
+				pace = "tight"
+			case v >= generousPace:
+				pace = "generous"
+			}
+		}
+		topSpare := r.State != "eco" && pace != "tight" && (r.TopLeft == nil || *r.TopLeft > topReserve)
+
+		// worker is the model that does the work, and its effort.
+		worker, workerEffort := cat.Daily, effort
+		switch {
+		case work == "light" && hint != "raise":
+			worker, workerEffort = cat.Light, "low"
+		case work != "light" && hint == "raise":
+			worker, choice.Learned = cat.Strong, hint
+		case work == "light":
+			choice.Learned = hint
+		case work == "routine" && pace == "tight" && cat.Light != cat.Daily:
+			worker, choice.Pace = cat.Light, pace
+		}
+		// design opens hard work: the top model, unless the provider is
+		// short of quota or the model's own window is nearly out.
+		design := func() *Step {
+			if topSpare {
+				if s := step(r, "plan", cat.Top, p.DesignEffort); s != nil {
+					return s
+				}
+			}
+			return step(r, "plan", cat.Strong, p.DesignEffort)
+		}
+		// review builds the closing check. Sensitive work on Claude is
+		// checked by Codex when Codex has quota to spare; with quota to
+		// spare here, the top model checks large and hard work.
+		review := func() *Step {
+			if sensitive && p.CrossCheck && r.Provider == "claudeAgent" {
 				for _, x := range valid {
 					if x.Provider == "codex" && x.State == "normal" {
-						reviewer = x
-						break
+						other, _ := entry(x.Provider)
+						if s := step(x, "review", other.Strong, p.CheckEffort); s != nil {
+							return s
+						}
 					}
 				}
 			}
-			reviewerCat, _ := entry(reviewer.Provider)
-			review := step(reviewer, "review", reviewerCat.Architect, "high")
-			if review == nil {
-				review = step(r, "review", cat.Architect, "high")
+			if pace == "generous" && topSpare && (work == "large" || work == "hard") {
+				if s := step(r, "review", cat.Top, p.CheckEffort); s != nil {
+					choice.Pace = pace
+					return s
+				}
 			}
-			implementer := cat.Implementer
-			if r.Provider == "claudeAgent" {
-				implementer = cat.Lead
+			return step(r, "review", cat.Strong, p.CheckEffort)
+		}
+		var stages []*Step
+		switch work {
+		case "hard":
+			stages = []*Step{design(), step(r, "implement", worker, workerEffort), review()}
+			choice.Split = p.Split
+		case "large":
+			if p.Split {
+				stages = append(stages, step(r, "plan", cat.Strong, p.CheckEffort))
+				choice.Split = true
 			}
-			stages = []*Step{
-				step(r, "plan", cat.Architect, "high"),
-				step(r, "implement", implementer, "medium"),
-				review,
+			stages = append(stages, step(r, "implement", worker, workerEffort))
+			if hint == "trust" && !sensitive {
+				choice.Learned = hint
+			} else {
+				stages = append(stages, review())
 			}
 		default:
-			effort := "medium"
-			if r.State == "eco" {
-				effort = "low"
-			}
-			stages = []*Step{
-				step(r, "plan_and_accept", cat.Lead, effort),
-				step(r, "implement", cat.Implementer, "low"),
+			stages = []*Step{step(r, "implement_and_test", worker, workerEffort)}
+			if sensitive {
+				stages = append(stages, review())
 			}
 		}
 		steps := make([]Step, 0, len(stages))
@@ -530,9 +662,26 @@ func Route(rows []Row, risk, only string, skip []string) Plan {
 				steps = append(steps, *s)
 			}
 		}
-		if len(steps) == len(stages) {
-			plan.Routes = append(plan.Routes, Choice{Provider: r.Provider, Mode: r.State, Steps: steps})
+		if len(steps) != len(stages) {
+			continue
 		}
+		choice.Steps = steps
+		choice.Workers = map[string]Target{}
+		for tier, s := range map[string]*Step{
+			"light":  step(r, "implement", cat.Light, "low"),
+			"daily":  step(r, "implement", worker, workerEffort),
+			"strong": step(r, "implement", cat.Strong, effort),
+		} {
+			if s != nil {
+				choice.Workers[tier] = s.Target
+			}
+		}
+		if work == "light" && hint != "raise" {
+			if s := step(r, "implement", cat.Daily, effort); s != nil {
+				choice.Workers["daily"] = s.Target
+			}
+		}
+		plan.Routes = append(plan.Routes, choice)
 	}
 	if len(plan.Routes) > 0 {
 		plan.Decision = "ready"

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -19,23 +20,25 @@ const (
 	PreviousFile  = "catalog.previous.json"
 )
 
-// Roles a provider's models fill, and the effort levels a plan asks of each.
-var roleEfforts = map[string][]string{
-	"architect":   {"high"},
-	"lead":        {"low", "medium"},
-	"implementer": {"low"},
+// The effort levels a plan asks of the model in each tier.
+var tierEfforts = map[string][]string{
+	"top":    {"medium", "high"},
+	"strong": {"medium", "high"},
+	"daily":  {"low", "medium"},
+	"light":  {"low", "medium"},
 }
 
-// Roles lists the role names in order.
-var Roles = []string{"architect", "lead", "implementer"}
+// Tiers lists the tier names, strongest first.
+var Tiers = []string{"top", "strong", "daily", "light"}
 
 var builtinCatalog = slices.Clone(Catalog)
 
 type catalogEntry struct {
-	Provider    string `json:"provider"`
-	Architect   string `json:"architect"`
-	Lead        string `json:"lead"`
-	Implementer string `json:"implementer"`
+	Provider string `json:"provider"`
+	Top      string `json:"top"`
+	Strong   string `json:"strong"`
+	Daily    string `json:"daily"`
+	Light    string `json:"light"`
 }
 
 type catalogFile struct {
@@ -47,9 +50,9 @@ type catalogFile struct {
 func CatalogDir(home string) string { return filepath.Join(home, ".codeagent-router") }
 
 func toFile(c []Entry) catalogFile {
-	f := catalogFile{SchemaVersion: 1}
+	f := catalogFile{SchemaVersion: 2}
 	for _, e := range c {
-		f.Providers = append(f.Providers, catalogEntry{e.Provider, e.Architect, e.Lead, e.Implementer})
+		f.Providers = append(f.Providers, catalogEntry{e.Provider, e.Top, e.Strong, e.Daily, e.Light})
 	}
 	return f
 }
@@ -58,7 +61,7 @@ func toFile(c []Entry) catalogFile {
 // from the built-in catalog: the providers, their order, effort option and
 // program are part of the program.
 func fromFile(f catalogFile) ([]Entry, error) {
-	if f.SchemaVersion != 1 {
+	if f.SchemaVersion != 2 {
 		return nil, fmt.Errorf("unsupported schemaVersion %d", f.SchemaVersion)
 	}
 	if len(f.Providers) != len(builtinCatalog) {
@@ -71,12 +74,12 @@ func fromFile(f catalogFile) ([]Entry, error) {
 			return nil, fmt.Errorf("provider %s is missing", out[i].Provider)
 		}
 		e := f.Providers[j]
-		for _, m := range []string{e.Architect, e.Lead, e.Implementer} {
+		for _, m := range []string{e.Top, e.Strong, e.Daily, e.Light} {
 			if strings.TrimSpace(m) == "" || strings.ContainsAny(m, " \t\n\"'") {
 				return nil, fmt.Errorf("provider %s has an empty or malformed model name", e.Provider)
 			}
 		}
-		out[i].Architect, out[i].Lead, out[i].Implementer = e.Architect, e.Lead, e.Implementer
+		out[i].Top, out[i].Strong, out[i].Daily, out[i].Light = e.Top, e.Strong, e.Daily, e.Light
 	}
 	return out, nil
 }
@@ -177,11 +180,12 @@ func Listed(provider, root string) (models map[string][]string, ok bool) {
 // Finding is one result of checking a catalog against what providers list.
 type Finding struct {
 	Provider string `json:"provider"`
-	Role     string `json:"role,omitempty"`
+	Tier     string `json:"tier,omitempty"`
 	Model    string `json:"model,omitempty"`
 	// Kind is "missing" (the provider no longer lists the model),
 	// "effort" (it lacks a level the plans ask for), "unverified" (no
-	// record to check against) or "new" (a listed model no role uses).
+	// record to check against), "new" (a listed model no tier uses) or
+	// "newer" (a later model of the same family is listed).
 	Kind   string `json:"kind"`
 	Detail string `json:"detail"`
 }
@@ -189,14 +193,20 @@ type Finding struct {
 // Blocking reports whether a finding stops a catalog from being applied.
 func (f Finding) Blocking() bool { return f.Kind == "missing" || f.Kind == "effort" }
 
-func role(e Entry, name string) string {
+// tier points at the model an entry uses for a tier, or nil for an unknown
+// tier name.
+func tier(e *Entry, name string) *string {
 	switch name {
-	case "architect":
-		return e.Architect
-	case "lead":
-		return e.Lead
+	case "top":
+		return &e.Top
+	case "strong":
+		return &e.Strong
+	case "daily":
+		return &e.Daily
+	case "light":
+		return &e.Light
 	}
-	return e.Implementer
+	return nil
 }
 
 // Check compares a catalog with the models each provider lists.
@@ -209,15 +219,15 @@ func Check(c []Entry, root string) []Finding {
 			continue
 		}
 		used := map[string]bool{}
-		for _, r := range Roles {
-			model := role(e, r)
+		for _, r := range Tiers {
+			model := *tier(&e, r)
 			used[model] = true
 			levels, found := listed[model]
 			if !found {
 				out = append(out, Finding{e.Provider, r, model, "missing", "the provider does not list this model"})
 				continue
 			}
-			for _, want := range roleEfforts[r] {
+			for _, want := range tierEfforts[r] {
 				if !slices.Contains(levels, want) {
 					out = append(out, Finding{e.Provider, r, model, "effort", "the model does not offer effort " + want})
 				}
@@ -247,9 +257,9 @@ func Candidate(dir string) ([]Entry, bool, error) {
 	return c, err == nil, err
 }
 
-// SetCandidate changes one role's model in the candidate. The active
+// SetCandidate changes one tier's model in the candidate. The active
 // catalog is not touched.
-func SetCandidate(dir, provider, roleName, model string) error {
+func SetCandidate(dir, provider, tierName, model string) error {
 	c, _, err := Candidate(dir)
 	if err != nil {
 		return fmt.Errorf("the candidate is not usable (%w); delete %s to start again", err, filepath.Join(dir, CandidateFile))
@@ -258,16 +268,11 @@ func SetCandidate(dir, provider, roleName, model string) error {
 	if i < 0 {
 		return fmt.Errorf("unknown provider %q", provider)
 	}
-	switch roleName {
-	case "architect":
-		c[i].Architect = model
-	case "lead":
-		c[i].Lead = model
-	case "implementer":
-		c[i].Implementer = model
-	default:
-		return fmt.Errorf("unknown role %q (choose from %s)", roleName, strings.Join(Roles, ", "))
+	slot := tier(&c[i], tierName)
+	if slot == nil {
+		return fmt.Errorf("unknown tier %q (choose from %s)", tierName, strings.Join(Tiers, ", "))
 	}
+	*slot = model
 	if _, err := fromFile(toFile(c)); err != nil {
 		return err
 	}
@@ -320,4 +325,75 @@ func Rollback(dir string) error {
 	}
 	Catalog = c
 	return os.Remove(previous)
+}
+
+// family splits a model name into its name without the version and the
+// version numbers: claude-opus-5-6 is claude-opus and 5, 6.
+func family(slug string) (string, []int) {
+	var name []string
+	var version []int
+	for _, part := range strings.Split(slug, "-") {
+		var nums []int
+		for _, n := range strings.Split(part, ".") {
+			v, err := strconv.Atoi(n)
+			if err != nil {
+				nums = nil
+				break
+			}
+			nums = append(nums, v)
+		}
+		if nums == nil {
+			name = append(name, part)
+		} else {
+			version = append(version, nums...)
+		}
+	}
+	return strings.Join(name, "-"), version
+}
+
+// Suggest moves each tier to the newest listed model of the same family
+// that offers the efforts the tier needs. It returns the changed catalog and
+// one finding per change; nothing is stored.
+func Suggest(c []Entry, root string) ([]Entry, []Finding) {
+	out := slices.Clone(c)
+	var changes []Finding
+	for i := range out {
+		listed, ok := Listed(out[i].Provider, root)
+		if !ok {
+			continue
+		}
+		names := make([]string, 0, len(listed))
+		for m := range listed {
+			names = append(names, m)
+		}
+		sort.Strings(names)
+		for _, t := range Tiers {
+			slot := tier(&out[i], t)
+			name, best := family(*slot)
+			pick := *slot
+			for _, m := range names {
+				n, v := family(m)
+				if n != name || slices.Compare(v, best) <= 0 {
+					continue
+				}
+				if slices.ContainsFunc(tierEfforts[t], func(e string) bool { return !slices.Contains(listed[m], e) }) {
+					continue
+				}
+				pick, best = m, v
+			}
+			if pick != *slot {
+				changes = append(changes, Finding{out[i].Provider, t, *slot, "newer", pick + " is listed"})
+				*slot = pick
+			}
+		}
+	}
+	return out, changes
+}
+
+// StoreCandidate keeps a catalog as the candidate.
+func StoreCandidate(dir string, c []Entry) error {
+	if _, err := fromFile(toFile(c)); err != nil {
+		return err
+	}
+	return writeCatalog(filepath.Join(dir, CandidateFile), c)
 }
